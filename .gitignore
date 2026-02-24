@@ -1,0 +1,39 @@
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+go.work
+
+# Config with secrets
+config.json
+
+# Workspace data
+workspace/
+.coding-platform/
+
+# Build artifacts
+bin/
+dist/
+build/
+
+# Dependencies
+vendor/
+node_modules/
+
+# Logs
+*.log
+logs/
+
+# OS files
+Thumbs.db

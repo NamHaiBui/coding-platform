@@ -1,0 +1,29 @@
+version: '3.8'
+
+services:
+  frontend:
+    build:
+      context: ../workspace/${SESSION_ID}/frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    networks:
+      - sandbox
+    environment:
+      - NEXT_PUBLIC_API_URL=http://backend:8080
+
+  # backend:
+  #   build:
+  #     context: ../workspace/${SESSION_ID}/backend
+  #     dockerfile: Dockerfile
+  #   ports:
+  #     - "8080:8080"
+  #   networks:
+  #     - sandbox
+  #   environment:
+  #     - PORT=8080
+
+networks:
+  sandbox:
+    name: coding-platform-sandbox
+    driver: bridge

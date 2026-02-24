@@ -1,0 +1,39 @@
+{
+  "server": {
+    "address": "0.0.0.0:8080",
+    "port": 8080
+  },
+  "workspace": {
+    "base_path": "/tmp/coding-platform/workspace"
+  },
+  "llm": {
+    "default_provider": "ollama",
+    "providers": {
+      "ollama": {
+        "type": "ollama",
+        "endpoint": "http://localhost:8001/v1",
+        "api_key": "",
+        "model": "llama3.2",
+        "max_tokens": 32356
+      },
+      "openai": {
+        "type": "openai",
+        "endpoint": "https://api.openai.com/v1",
+        "api_key": "sk-...",
+        "model": "gpt-4",
+        "max_tokens": 4096
+      },
+      "azure": {
+        "type": "azure",
+        "endpoint": "https://YOUR_RESOURCE.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT",
+        "api_key": "",
+        "model": "gpt-4",
+        "max_tokens": 4096
+      }
+    }
+  },
+  "sandbox": {
+    "docker_compose_path": "./sandbox/docker-compose.yml",
+    "network_name": "coding-platform-sandbox"
+  }
+}
