@@ -138,15 +138,17 @@ func defaultToolGovernancePolicy() *ToolGovernancePolicy {
 	return &ToolGovernancePolicy{
 		AllowedToolsByAgent: map[string][]string{
 			"analyzer":       {"read_file", "list_dir", "update_md", "dependency_graph"},
-			"frontend_coder": {"read_file", "write_file", "list_dir", "update_md", "dependency_graph", "exec"},
-			"tester":         {"read_file", "list_dir", "update_md", "dependency_graph", "exec"},
+			"frontend_coder": {"read_file", "write_file", "list_dir", "update_md", "dependency_graph", "exec", "frontend_scaffold", "frontend_install", "frontend_build", "frontend_dev_check", "test_scaffold", "test_run"},
+			"backend_coder":  {"read_file", "write_file", "list_dir", "update_md", "dependency_graph", "exec"},
+			"tester":         {"read_file", "list_dir", "update_md", "dependency_graph", "exec", "frontend_check_all", "frontend_install", "frontend_lint", "frontend_build", "frontend_test", "frontend_dev_check", "test_scaffold", "test_run", "test_coverage", "test_check_all"},
 			"reviewer":       {"read_file", "list_dir", "update_md", "dependency_graph", "exec"},
 		},
 		ContextBudgetByAgent: map[string]int{
-			"analyzer":       3000,
-			"frontend_coder": 5000,
-			"tester":         3500,
-			"reviewer":       3500,
+			"analyzer":       4192,
+			"frontend_coder": 4192,
+			"backend_coder":  4192,
+			"tester":         4192,
+			"reviewer":       4192,
 		},
 	}
 }
@@ -188,6 +190,21 @@ func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manage
 	reg.Register(tools.NewUpdateMDTool(func(sessionID, filename, content string) error {
 		return wsManager.WriteMDFile(sessionID, filename, content)
 	}))
+
+	// Pre-built frontend tools — generators & checkers that replace raw exec calls.
+	reg.Register(tools.NewFrontendScaffoldTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewFrontendInstallTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewFrontendLintTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewFrontendBuildTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewFrontendTestTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewFrontendDevCheckTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewFrontendCheckAllTool(cfg.Workspace.BasePath))
+
+	// Pre-built test tools — Jest + RTL scaffolding & execution.
+	reg.Register(tools.NewTestScaffoldTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewTestRunTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewTestCoverageTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewTestCheckAllTool(cfg.Workspace.BasePath))
 
 	// Load initial user memory from file
 	initialUserMemory := ""
@@ -231,6 +248,7 @@ func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manage
 	if err := o.loadPersistedSessions(); err != nil {
 		log.Printf("[orchestrator] failed to load persisted sessions: %v", err)
 	}
+	o.recoverStaleSessions()
 	go o.listenInbound()
 	return o
 }
@@ -239,17 +257,18 @@ func (o *Orchestrator) applyToolPolicyToAgents() {
 	if o.toolPolicy == nil {
 		return
 	}
-	if limit, ok := o.toolPolicy.ContextBudgetByAgent["analyzer"]; ok {
-		o.analyzer.SetContextTokenLimit(limit)
+	type limiter interface{ SetContextTokenLimit(int) }
+	agents := map[string]limiter{
+		"analyzer":       o.analyzer,
+		"frontend_coder": o.frontendCoder,
+		"backend_coder":  o.backendCoder,
+		"tester":         o.tester,
+		"reviewer":       o.reviewer,
 	}
-	if limit, ok := o.toolPolicy.ContextBudgetByAgent["frontend_coder"]; ok {
-		o.frontendCoder.SetContextTokenLimit(limit)
-	}
-	if limit, ok := o.toolPolicy.ContextBudgetByAgent["tester"]; ok {
-		o.tester.SetContextTokenLimit(limit)
-	}
-	if limit, ok := o.toolPolicy.ContextBudgetByAgent["reviewer"]; ok {
-		o.reviewer.SetContextTokenLimit(limit)
+	for name, a := range agents {
+		if limit, ok := o.toolPolicy.ContextBudgetByAgent[name]; ok {
+			a.SetContextTokenLimit(limit)
+		}
 	}
 }
 
@@ -266,7 +285,7 @@ func (o *Orchestrator) CreateSession(ctx context.Context, htmlContent string) (s
 		Level:          types.MemoryLevelUser,
 		Summary:        o.initialUserMemory,
 		RecentActivity: []types.Message{},
-		TokenThreshold: 2000,
+		TokenThreshold: 2048,
 		PromptTemplate: userMemorySummarizationPrompt,
 	}
 
@@ -275,7 +294,7 @@ func (o *Orchestrator) CreateSession(ctx context.Context, htmlContent string) (s
 		Level:          types.MemoryLevelProject,
 		Summary:        "",
 		RecentActivity: []types.Message{},
-		TokenThreshold: 4000,
+		TokenThreshold: 8192,
 		PromptTemplate: projectMemorySummarizationPrompt,
 	}
 	userMemory.SubNodes = append(userMemory.SubNodes, projectMemory)
@@ -284,7 +303,7 @@ func (o *Orchestrator) CreateSession(ctx context.Context, htmlContent string) (s
 		ID:            id,
 		WorkspacePath: wsPath,
 		CurrentPhase:  "initialization",
-		MaxLoops:      20,
+		MaxLoops:      1000,
 		Status:        "created",
 		HTMLContent:   htmlContent,
 		Tasks:         o.defaultTasks(id),
@@ -466,7 +485,7 @@ func (o *Orchestrator) routeMessage(ctx context.Context, msg bus.Message) {
 	case "awaiting_user_review":
 		o.phaseUserReview(ctx, state, msg.Content)
 	case "requires_human":
-		o.bus.PublishOutbound(msg.SessionID, "Human feedback required. Please provide your input.", nil)
+		o.phaseUserReview(ctx, state, msg.Content)
 	default:
 		o.bus.PublishOutbound(msg.SessionID, fmt.Sprintf("Unknown phase: %s", state.CurrentPhase), nil)
 	}
@@ -510,7 +529,13 @@ func (o *Orchestrator) phaseAnalyze(ctx context.Context, state *SessionState) {
 
 // phaseConfirm handles user confirmation before execution
 func (o *Orchestrator) phaseConfirm(ctx context.Context, state *SessionState, content string) {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		o.bus.PublishOutbound(state.ID, "📝 Please share your thoughts on the generated output before we continue.", nil)
+		return
+	}
 
+	o.bus.PublishOutbound(state.ID, "💬 Processing your feedback…", nil)
 	switch content {
 	case "proceed", "yes", "y":
 		o.setPhase(state, "executing")
@@ -637,7 +662,7 @@ func (o *Orchestrator) recordProjectActivity(ctx context.Context, state *Session
 	if state.ProjectMemory == nil {
 		state.ProjectMemory = &types.MemoryNode{
 			Level:          types.MemoryLevelProject,
-			TokenThreshold: 4000,
+			TokenThreshold: 8192,
 			PromptTemplate: projectMemorySummarizationPrompt,
 		}
 	}
@@ -662,8 +687,21 @@ func (o *Orchestrator) recordProjectActivity(ctx context.Context, state *Session
 	}
 }
 
+// readAgentReport reads a session MD file, returning "" on error (non-fatal).
+func (o *Orchestrator) readAgentReport(sessionID, relPath string) string {
+	content, err := o.workspace.ReadMDFile(sessionID, relPath)
+	if err != nil {
+		return ""
+	}
+	return content
+}
+
 // runWorkflow executes the full Frontend → Contract → Backend → Test → Review loop
 func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
+	// Cross-loop memory: carry forward the last report contents so agents can
+	// see what they (and other agents) did in the previous iteration.
+	var prevFrontendReport, prevTesterReport, prevReviewerReport string
+
 	for state.LoopCount < state.MaxLoops {
 		o.mu.Lock()
 		state.LoopCount++
@@ -675,36 +713,39 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		o.setTaskStatus(state.ID, "frontend", types.TaskStatusFrontend, fmt.Sprintf("Loop %d", state.LoopCount))
 		o.bus.PublishAgent(state.ID, "frontend_coder", "Generating frontend…", map[string]interface{}{"loop": state.LoopCount})
 		o.bus.PublishOutbound(state.ID, fmt.Sprintf("🧩 Loop %d — Generating frontend…", state.LoopCount), nil)
-		frontendUsage, err := o.frontendCoder.Generate(ctx, &agent.FrontendCoderContext{SessionID: state.ID})
+		frontendUsage, err := o.frontendCoder.Generate(ctx, &agent.FrontendCoderContext{
+			SessionID:        state.ID,
+			LoopCount:        state.LoopCount,
+			PriorReport:      prevFrontendReport,
+			ReviewerFeedback: prevReviewerReport,
+			TesterReport:     prevTesterReport,
+		})
 		if err != nil {
 			o.setTaskStatus(state.ID, "frontend", types.TaskStatusFailed, err.Error())
 			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Frontend generation failed: %v", err), nil)
 			continue
 		}
 		o.recordUsage(state.ID, "frontend_coder", frontendUsage)
-		if err := o.requireReport(state.ID, ".agents/frontend-status.md", "# Frontend Status"); err != nil {
-			o.setTaskStatus(state.ID, "frontend", types.TaskStatusFailed, err.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Frontend status report missing/invalid: %v", err), nil)
-			o.recordProjectActivity(ctx, state, "orchestrator", "frontend_coder report missing/invalid")
-			continue
-		}
+		o.ensureAgentReport(ctx, state, "frontend_coder", ".agents/frontend-status.md", "# Frontend Status")
 		o.setTaskStatus(state.ID, "frontend", types.TaskStatusDone, "Frontend generation complete")
 		o.recordProjectActivity(ctx, state, "frontend_coder", "Frontend generated")
 
-		// --- Backend --- (temporarily disabled)
-		// o.bus.PublishAgent(state.ID, "backend_coder", "Generating backend…", map[string]interface{}{"loop": state.LoopCount})
-		// o.bus.PublishOutbound(state.ID, fmt.Sprintf("⚙️  Loop %d — Generating Go backend…", state.LoopCount), nil)
-		// if _, err := o.backendCoder.Generate(ctx, &agent.BackendCoderContext{SessionID: state.ID}); err != nil {
-		// 	o.bus.PublishOutbound(state.ID, fmt.Sprintf("Backend failed: %v", err), nil)
-		// 	continue
-		// }
-		o.setTaskStatus(state.ID, "backend", types.TaskStatusDone, "Backend coder is disabled; backend interactions may be mocked/stubbed")
+		// Snapshot the current frontend report for tester/reviewer context.
+		curFrontendReport := o.readAgentReport(state.ID, ".agents/frontend-status.md")
+
+		// ── Backend (disabled) ──
+		o.setTaskStatus(state.ID, "backend", types.TaskStatusDone, "Skipped — backend coder disabled")
 
 		// --- Test ---
 		o.setTaskStatus(state.ID, "testing", types.TaskStatusTesting, fmt.Sprintf("Loop %d", state.LoopCount))
 		o.bus.PublishAgent(state.ID, "tester", "Running tests…", map[string]interface{}{"loop": state.LoopCount})
 		o.bus.PublishOutbound(state.ID, fmt.Sprintf("🧪 Loop %d — Running tests…", state.LoopCount), nil)
-		testResult, err := o.tester.Test(ctx, &agent.TesterContext{SessionID: state.ID})
+		testResult, err := o.tester.Test(ctx, &agent.TesterContext{
+			SessionID:      state.ID,
+			LoopCount:      state.LoopCount,
+			PriorReport:    prevTesterReport,
+			FrontendStatus: curFrontendReport,
+		})
 		if err != nil {
 			o.setTaskStatus(state.ID, "testing", types.TaskStatusFailed, err.Error())
 			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Tests errored: %v", err), nil)
@@ -730,9 +771,15 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		}
 
 		// --- Review ---
+		curTesterReport := o.readAgentReport(state.ID, ".agents/tester-report.md")
 		o.setTaskStatus(state.ID, "review", types.TaskStatusReview, "Review in progress")
 		o.bus.PublishAgent(state.ID, "reviewer", "Reviewing…", nil)
-		reviewResult, err := o.reviewer.Review(ctx, &agent.ReviewerContext{SessionID: state.ID})
+		reviewResult, err := o.reviewer.Review(ctx, &agent.ReviewerContext{
+			SessionID:    state.ID,
+			LoopCount:    state.LoopCount,
+			PriorReport:  prevReviewerReport,
+			TesterReport: curTesterReport,
+		})
 		if err != nil {
 			o.setTaskStatus(state.ID, "review", types.TaskStatusFailed, err.Error())
 			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Review failed: %v", err), nil)
@@ -758,6 +805,11 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 			o.setTaskStatus(state.ID, "review", types.TaskStatusFailed, "Review found blocking issues")
 			o.recordProjectActivity(ctx, state, "reviewer", "Review found blocking issues")
 		}
+
+		// Snapshot all reports for the NEXT loop iteration's agent context.
+		prevFrontendReport = o.readAgentReport(state.ID, ".agents/frontend-status.md")
+		prevTesterReport = o.readAgentReport(state.ID, ".agents/tester-report.md")
+		prevReviewerReport = o.readAgentReport(state.ID, ".agents/reviewer-feedback.md")
 
 		if testPassed && reviewReady {
 			o.appendOrchestratorLog(state.ID, "Orchestrator checked tester/reviewer reports and validated final result")
@@ -1035,6 +1087,37 @@ func (o *Orchestrator) requireReport(sessionID, relPath, defaultHeader string) e
 	return nil
 }
 
+// ensureAgentReport validates that an agent produced its MD report.
+// If missing, it tries an agent-specific retry and, as a last resort,
+// writes a fallback report so downstream agents can proceed instead of
+// re-running the entire workflow loop.
+func (o *Orchestrator) ensureAgentReport(ctx context.Context, state *SessionState, agentName, reportPath, defaultHeader string) {
+	if err := o.requireReport(state.ID, reportPath, defaultHeader); err == nil {
+		return
+	}
+
+	// Agent-specific retry: give the agent a focused second chance.
+	switch agentName {
+	case "frontend_coder":
+		o.bus.PublishOutbound(state.ID, "Frontend report missing — requesting focused report write…", nil)
+		if usage, err := o.frontendCoder.WriteReport(ctx, &agent.FrontendCoderContext{SessionID: state.ID}); err == nil {
+			o.recordUsage(state.ID, agentName, usage)
+		}
+		if err := o.requireReport(state.ID, reportPath, defaultHeader); err == nil {
+			return
+		}
+	}
+
+	// Last resort: orchestrator writes a fallback so downstream agents can proceed.
+	fallback := fmt.Sprintf(
+		"%s\n\n_Written by orchestrator — %s did not produce a report._\n\nStatus: DONE (unverified)\n",
+		defaultHeader, agentName,
+	)
+	_ = o.workspace.WriteMDFile(state.ID, reportPath, fallback)
+	o.appendOrchestratorLog(state.ID, fmt.Sprintf("Wrote fallback report for %s at %s", agentName, reportPath))
+	o.recordProjectActivity(ctx, state, "orchestrator", fmt.Sprintf("Wrote fallback %s (%s did not produce one)", reportPath, agentName))
+}
+
 func (o *Orchestrator) evaluateTesterReport(sessionID string) (bool, error) {
 	if err := o.requireReport(sessionID, ".agents/tester-report.md", "# Test Report"); err != nil {
 		return false, err
@@ -1269,7 +1352,7 @@ func (o *Orchestrator) discoverSessionStatesFromWorkspace() (map[string]*Session
 			WorkspacePath: sessionDir,
 			CurrentPhase:  "unknown",
 			LoopCount:     0,
-			MaxLoops:      20,
+			MaxLoops:      1000,
 			Status:        "discovered",
 			Tasks:         o.defaultTasks(name),
 			TokenUsage:    o.defaultTokenUsage(),
@@ -1317,6 +1400,38 @@ func discoverSessionTimestamps(sessionDir string) (time.Time, time.Time) {
 	}
 
 	return createdAt, updatedAt
+}
+
+// recoverStaleSessions resets sessions that were stuck mid-execution when the
+// process was killed (e.g. SIGINT). Without this, routeMessage replies
+// "Execution in progress…" but nothing is actually running.
+func (o *Orchestrator) recoverStaleSessions() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var recovered int
+	for _, s := range o.sessions {
+		if s == nil {
+			continue
+		}
+		switch s.CurrentPhase {
+		case "executing", "analyzing":
+			log.Printf("[orchestrator] Recovering stale session %s (was %s/%s)", s.ID, s.CurrentPhase, s.Status)
+			s.CurrentPhase = "confirmation_pending"
+			s.Status = "recovered"
+			s.UpdatedAt = time.Now()
+			recovered++
+		case "unknown":
+			// Discovered from workspace but never persisted — make resumable
+			s.CurrentPhase = "confirmation_pending"
+			s.Status = "discovered"
+			s.UpdatedAt = time.Now()
+			recovered++
+		}
+	}
+	if recovered > 0 {
+		log.Printf("[orchestrator] Recovered %d stale session(s)", recovered)
+		o.persistSessionsLocked()
+	}
 }
 
 func (o *Orchestrator) persistSessionsLocked() {

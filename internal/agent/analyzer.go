@@ -49,9 +49,7 @@ func NewAnalyzer(provider ChatProvider, registry *tools.ToolRegistry, opts ...Ag
 
 // BuildSystemPrompt generates the system prompt for the given context.
 func (a *Analyzer) BuildSystemPrompt(actx *AnalyzerContext) string {
-	return prompts.BuildAnalyzerPrompt(actx.SessionID) + a.SkillsContext(
-		"coding_pattern/coding_patterns",
-	)
+	return prompts.BuildAnalyzerPrompt(actx.SessionID)
 }
 
 // Analyze runs the analyzer on the given HTML content.

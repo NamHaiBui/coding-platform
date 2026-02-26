@@ -120,7 +120,7 @@ func defaultConfig() *Config {
 					Type:      "llama.cpp",
 					Endpoint:  "http://localhost:8001/v1",
 					Model:     "Qwen-3-Coder",
-					MaxTokens: 4096,
+					MaxTokens: 8192,
 				},
 			},
 		},

@@ -99,9 +99,9 @@ workspace/{session_id}/
 
 ## TODO
 
-- [ ] Implement Analyzer agent
-- [ ] Implement FrontendCoder agent
-- [ ] Implement BackendCoder agent
+- [x] Implement Analyzer agent
+- [x] Implement FrontendCoder agent
+- [x] Implement BackendCoder agent
 - [ ] Implement Tester agent with Playwright
 - [ ] Implement Reviewer agent
 - [ ] Add template bricks (kb/)
@@ -109,6 +109,10 @@ workspace/{session_id}/
 - [ ] Add git operations tool
 - [ ] Implement Docker sandbox controller
 - [ ] Add session persistence
+
+```txt
+/new <html lang=\"en\"> <head> <meta charset=\"UTF-8\"/> <title>Weather Card</title> <style> *{box-sizing:border-box;margin:0;padding:0} body{min-height:100vh;display:flex;align-items:center;justify-content:center; background:linear-gradient(135deg,#1a1a2e,#16213e,#0f3460);font-family:\"Inter\",sans-serif} .card{width:320px;background:rgba(255,255,255,0.08);backdrop-filter:blur(20px); border:1px solid rgba(255,255,255,0.15);border-radius:24px;padding:32px;color:#fff; box-shadow:0 25px 50px rgba(0,0,0,0.4)} .location{font-size:.8rem;letter-spacing:.15em;text-transform:uppercase;opacity:.6;margin-bottom:4px} .city{font-size:1.6rem;font-weight:700;margin-bottom:24px} .temp-row{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px} .temp{font-size:5rem;font-weight:200;line-height:1} .unit{font-size:1.5rem;margin-top:12px;opacity:.5} .desc{font-size:1rem;opacity:.7;margin-bottom:28px;text-transform:capitalize} .stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px} .stat{background:rgba(255,255,255,0.06);border-radius:14px;padding:14px;text-align:center} .stat-val{font-size:1.1rem;font-weight:600} .stat-lbl{font-size:.65rem;opacity:.5;text-transform:uppercase;letter-spacing:.1em;margin-top:4px} .toggle{margin-top:24px;display:flex;gap:8px} .toggle button{flex:1;padding:10px;border-radius:99px;border:1px solid rgba(255,255,255,.2);}</style></head><body></body></html>
+```
 
 ## License
 

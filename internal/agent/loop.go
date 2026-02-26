@@ -36,8 +36,8 @@ func NewAgentLoop(agentName string, provider ChatProvider, registry *tools.ToolR
 		tools:               registry,
 		maxIterations:       20,
 		temperature:         0.7,
-		summarizationPrompt: "Summarize the previous actions taken, working directory, what was changed, and the user opinions on the work in that department.",
-		tokenThreshold:      4096,
+		summarizationPrompt: "Summarize: actions taken, current directory, files changed, user feedback.",
+		tokenThreshold:      8192,
 	}
 }
 

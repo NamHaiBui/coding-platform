@@ -28,8 +28,8 @@ func DefaultAgentConfig() AgentConfig {
 	return AgentConfig{
 		MaxIterations:       20,
 		Temperature:         0.7,
-		SummarizationPrompt: "Summarize the previous actions taken, working directory, what was changed, and the user opinions on the work in that department.",
-		TokenThreshold:      4096, // Default threshold
+		SummarizationPrompt: "Summarize: actions taken, current directory, files changed, user feedback.",
+		TokenThreshold:      4192,
 	}
 }
 

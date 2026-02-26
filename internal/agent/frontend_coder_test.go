@@ -88,3 +88,29 @@ func TestFrontendCoder_SessionIDInPrompt(t *testing.T) {
 		t.Error("prompt should reflect the session ID from context")
 	}
 }
+
+func TestFrontendCoder_WriteReport_Success(t *testing.T) {
+	provider := newMockProvider(simpleResponse("Report written."))
+	f := NewFrontendCoder(provider, emptyRegistry())
+
+	usage, err := f.WriteReport(context.Background(), &FrontendCoderContext{SessionID: "sess-wr"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if usage == nil {
+		t.Error("expected usage info to be returned")
+	}
+}
+
+func TestFrontendCoder_WriteReport_Error(t *testing.T) {
+	provider := newMockProviderWithError(errors.New("connection refused"))
+	f := NewFrontendCoder(provider, emptyRegistry())
+
+	_, err := f.WriteReport(context.Background(), &FrontendCoderContext{SessionID: "sess-wre"})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "frontend_coder write report") {
+		t.Errorf("error should be wrapped with 'frontend_coder write report', got: %v", err)
+	}
+}

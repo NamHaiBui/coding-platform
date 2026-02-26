@@ -12,7 +12,10 @@ import (
 
 // TesterContext holds the per-execution context for the Tester agent.
 type TesterContext struct {
-	SessionID string
+	SessionID      string
+	LoopCount      int    // Current workflow loop iteration (1-based)
+	PriorReport    string // Content of tester-report.md from the previous loop
+	FrontendStatus string // Content of frontend-status.md from the current loop
 }
 
 // TestResult holds the outcome of a test run.
@@ -34,15 +37,35 @@ func NewTester(provider ChatProvider, registry *tools.ToolRegistry, opts ...Agen
 
 // BuildSystemPrompt generates the system prompt for the given context.
 func (t *Tester) BuildSystemPrompt(tctx *TesterContext) string {
-	return prompts.BuildTesterPrompt(tctx.SessionID) + t.SkillsContext(
-		"coding_pattern/development_workflow",
-	)
+	return prompts.BuildTesterPrompt(tctx.SessionID)
 }
 
 // Test runs the test suite on the generated application.
 func (t *Tester) Test(ctx context.Context, tctx *TesterContext) (*TestResult, error) {
 	sys := t.BuildSystemPrompt(tctx)
-	res, err := t.Run(ctx, tctx.SessionID, sys, "Run end-to-end tests.", nil)
+
+	// Build loop-continuity history.
+	var history []types.Message
+	if tctx.LoopCount > 1 {
+		var sections []string
+		sections = append(sections, fmt.Sprintf("This is loop %d. Compare with your previous results to detect regressions.", tctx.LoopCount))
+		if tctx.PriorReport != "" {
+			sections = append(sections, "## Your previous tester-report.md\n"+tctx.PriorReport)
+		}
+		if tctx.FrontendStatus != "" {
+			sections = append(sections, "## Current frontend-status.md\n"+tctx.FrontendStatus)
+		}
+		history = append(history, types.Message{
+			Role:    "user",
+			Content: "Context from the previous loop:\n\n" + strings.Join(sections, "\n\n"),
+		})
+		history = append(history, types.Message{
+			Role:    "assistant",
+			Content: "Understood. I will re-run all checks and compare against my previous report.",
+		})
+	}
+
+	res, err := t.Run(ctx, tctx.SessionID, sys, "Run end-to-end tests.", history)
 	if err != nil {
 		return nil, fmt.Errorf("tester: %w", err)
 	}

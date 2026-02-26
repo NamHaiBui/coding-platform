@@ -1,108 +1,67 @@
 package prompts
 
-// Shared prompt building blocks.
+// Shared prompt building blocks — kept compact for small context windows.
 // Every agent composes its final system prompt from these pieces + its own role
 // section. Keep each const focused on ONE concern so agents can mix-and-match.
 
 // CommunicationStyle tells the LLM to write for a non-technical audience.
 const CommunicationStyle = "\n## Communication Style\n" +
-	"- Write every status update, summary, and comment in plain, everyday English.\n" +
-	"- Avoid jargon. If you must use a technical term, add a short \"(that means ...)\" note.\n" +
-	"- Use short sentences. One idea per sentence.\n" +
-	"- Prefer bullet points over long paragraphs.\n" +
-	"- When reporting errors, explain what went wrong and what you will try next — like\n" +
-	"  you are explaining to a friend who does not code.\n"
+	"Write plain English. Avoid jargon. Short sentences. Bullet points over paragraphs.\n" +
+	"Explain errors simply: what went wrong, what you will try next.\n"
 
 // ToolReference is a concise cheat-sheet of the tools every agent can use.
-const ToolReference = "\n## Available Tools — Quick Reference\n\n" +
-	"| Tool              | What it does (in plain English)                                                    |\n" +
-	"|-------------------|------------------------------------------------------------------------------------|\n" +
-	"| read_file         | Opens a file and shows you its contents.                                           |\n" +
-	"| write_file        | Creates or overwrites a file with the content you give it.                         |\n" +
-	"| list_dir          | Lists all files and folders inside a directory.                                    |\n" +
-	"| exec              | Runs a shell command (e.g. npm install, go build) and returns what it printed.     |\n" +
-	"| update_md         | Saves a Markdown report to the .agents/ folder for the session.                    |\n" +
-	"| dependency_graph  | Scans the project and builds a map of how files depend on each other.              |\n" +
-	"\n### Tool Usage Tips\n" +
-	"- Always use **read_file** before editing — never guess what is in a file.\n" +
-	"- After writing or changing a file, immediately run the relevant build/lint command\n" +
-	"  with **exec** to catch mistakes early.\n" +
-	"- Use **list_dir** to orient yourself before diving into code.\n" +
-	"- Call **update_md** regularly — it is your progress journal.\n" +
-	"- Use **dependency_graph** when you need to understand which files are connected.\n" +
-	"- If an **exec** command fails, do dependency tracing in this order:\n" +
-	"  1) Find the failing function in the current file.\n" +
-	"  2) Trace outward in topological order: current file -> direct imports -> their imports.\n" +
-	"  3) Then trace reverse dependents (who imports this file) to find impact.\n" +
-	"  4) Fix the root cause first, then re-run the same **exec** command.\n"
+const ToolReference = "\n## Available Tools\n" +
+	"read_file — read a file | write_file — create/overwrite | list_dir — list contents\n" +
+	"exec — run shell command | update_md — save report to .agents/ | dependency_graph — map imports\n" +
+	"Read before editing. Build after writing. update_md regularly.\n" +
+	"On exec failure: trace deps (current file → imports → reverse dependents), fix root cause, re-run.\n"
+
+// FrontendToolReference extends ToolReference with the prebuilt frontend tools.
+// Use this for agents that work with the frontend (frontend_coder, tester).
+const FrontendToolReference = "\n## Available Tools\n" +
+	"### General\n" +
+	"read_file — read a file | write_file — create/overwrite | list_dir — list contents\n" +
+	"exec — run shell command | update_md — save report to .agents/ | dependency_graph — map imports\n" +
+	"\n### Frontend (prebuilt — prefer these over raw exec)\n" +
+	"frontend_scaffold  { session_id } — generate Next.js 14 + TS + Tailwind skeleton (skips existing files)\n" +
+	"frontend_install   { session_id } — npm install\n" +
+	"frontend_lint      { session_id } — npm run lint (skips if no lint script)\n" +
+	"frontend_build     { session_id } — npm run build (auto-installs if needed) ★ most important\n" +
+	"frontend_test      { session_id } — npm test (skips if no test script)\n" +
+	"frontend_dev_check { session_id, port? } — start dev server, probe with curl, kill\n" +
+	"frontend_check_all { session_id } — run full pipeline (install→lint→build→test) in one call\n" +
+	"\n### Testing (prebuilt — prefer these over raw exec)\n" +
+	"test_scaffold  { session_id } — generate Jest + RTL config (jest.config.ts, jest.setup.ts, sample test) + install deps\n" +
+	"test_run       { session_id } — npm test (auto-installs node_modules if needed)\n" +
+	"test_coverage  { session_id } — jest --coverage\n" +
+	"test_check_all { session_id } — run full test pipeline (config→deps→test→coverage) in one call\n" +
+	"\nPrefer prebuilt tools over exec for all npm/build operations. Use exec only for custom or one-off commands.\n" +
+	"Read before editing. Build after writing. update_md regularly.\n"
 
 // GitCommitPolicy mandates a commit after every meaningful file change.
 const GitCommitPolicy = "\n## Git Commit Policy\n" +
-	"After EVERY file you create or modify:\n" +
-	"1. Stage the file:  exec { \"command\": \"cd <workspace> && git add <file_path>\" }\n" +
-	"2. Commit with a clear, short message describing the change:\n" +
-	"   exec { \"command\": \"cd <workspace> && git commit -m \\\"<type>: <what changed>\\\"\" }\n" +
-	"\nCommit-message format:\n" +
-	"  feat: add user login page\n" +
-	"  fix: correct API endpoint typo in /api/users\n" +
-	"  refactor: extract header component\n" +
-	"  test: add unit tests for auth middleware\n" +
-	"  docs: update frontend-status.md with build results\n" +
-	"\nWhy? Small commits let us revert a single bad change without losing everything else.\n" +
-	"Do NOT batch many files into one giant commit.\n"
+	"After EVERY file change: git add <file> && git commit -m \"<type>: <what>\".\n" +
+	"Types: feat / fix / refactor / test / docs. One file per commit.\n"
 
 // CodingEtiquette covers clean-code principles every coder agent must follow.
 const CodingEtiquette = "\n## Coding Etiquette\n" +
-	"1. **Read before you write.** Always read existing files and the analyzer output\n" +
-	"   before creating anything new.\n" +
-	"2. **One thing at a time.** Finish one file, verify it compiles, commit it, then\n" +
-	"   move to the next.\n" +
-	"3. **Name things clearly.** Variables, files, and functions should explain\n" +
-	"   themselves without a comment.\n" +
-	"4. **Keep files small.** If a file is growing past ~200 lines, split it.\n" +
-	"5. **No dead code.** Do not leave commented-out blocks or unused imports.\n" +
-	"6. **Handle errors.** Never swallow an error silently — at minimum log it.\n" +
-	"7. **Be consistent.** Match the style already present in the project.\n"
+	"Read before write. One file at a time — verify it compiles, commit, then next.\n" +
+	"Clear names. Small files (<200 lines). No dead code. Handle errors. Match existing style.\n"
 
 // BugFixWorkflow is the loop coder agents must follow to ship working code.
-const BugFixWorkflow = "\n## Build, Run, Fix Loop\n" +
-	"After writing code you MUST prove it works before moving on:\n\n" +
-	"1. **Build / compile** the project:\n" +
-	"   - Frontend: exec { \"command\": \"cd <workspace>/frontend && npm run build\" }\n" +
-	"   - Backend:  exec { \"command\": \"cd <workspace>/backend && go build ./...\" }\n\n" +
-	"2. **Read the output.** If there are errors:\n" +
-	"   a. Read the failing file with read_file and locate the failing function first.\n" +
-	"   b. Build dependency context with dependency_graph for the relevant folder.\n" +
-	"   c. Trace topologically: current file -> direct imports -> transitive imports.\n" +
-	"   d. If needed, trace reverse dependents to see what else breaks.\n" +
-	"   e. Fix the root cause in write_file.\n" +
-	"   f. Commit the fix (see Git Commit Policy).\n" +
-	"   g. Re-run the build command.\n" +
-	"   h. Repeat until the build is green.\n\n" +
-	"3. **Run** the program briefly to check it starts without crashing:\n" +
-	"   - Frontend: exec { \"command\": \"cd <workspace>/frontend && timeout 10 npm run dev || true\" }\n" +
-	"   - Backend:  exec { \"command\": \"cd <workspace>/backend && timeout 10 go run ./cmd/server/main.go || true\" }\n\n" +
-	"4. **Record** every action and its result in your status markdown via update_md.\n" +
-	"   Include: command run, pass/fail, error message (if any), fix applied.\n\n" +
-	"Never report \"done\" if the build is red. Keep looping until it passes.\n"
+const BugFixWorkflow = "\n## Build-Fix Loop\n" +
+	"After writing code: build → read errors → fix root cause → commit → rebuild until green.\n" +
+	"Frontend: frontend_build { session_id } (or frontend_check_all for full pipeline).\n" +
+	"Backend: cd <ws>/backend && go build ./...\n" +
+	"Then frontend_dev_check { session_id } to verify no crash. Record every action via update_md.\n" +
+	"Never report done if the build is red.\n"
 
 // ActionJournal tells agents to maintain a running log of what they did.
-const ActionJournal = "\n## Action Journal (Markdown Report)\n" +
-	"You MUST maintain a detailed action log in your status markdown file. For every\n" +
-	"step you take, record:\n\n" +
-	"- **What you did** — e.g. \"Created app/page.tsx with the homepage layout.\"\n" +
-	"- **Command output** — paste the relevant lines from exec.\n" +
-	"- **Result** — success or failure.\n" +
-	"- **Fix applied** (if any) — what you changed and why.\n\n" +
-	"This journal is read by the Reviewer and Tester agents, so be accurate.\n" +
-	"End the report with a one-line summary: \"Status: DONE\" or \"Status: BLOCKED — <reason>\".\n"
+const ActionJournal = "\n## Action Journal\n" +
+	"Log every step in your status markdown: what you did, command output, result, fix applied.\n" +
+	"End with: \"Status: DONE\" or \"Status: BLOCKED — <reason>\".\n"
 
 // SelfCheckReminder reminds the agent to verify its own work before finishing.
 const SelfCheckReminder = "\n## Self-Check Before Finishing\n" +
-	"Before you say you are done, go through this checklist:\n" +
-	"1. Did you read the requirements (analyzer output / task description)?\n" +
-	"2. Does every file you created actually exist? (Use list_dir to verify.)\n" +
-	"3. Did the latest build/lint pass? (Re-run it to be sure.)\n" +
-	"4. Did you commit every file? (Run: exec { \"command\": \"git status\" })\n" +
-	"5. Did you write your status markdown with update_md?\n\n" +
-	"If any answer is \"no\", fix it before finishing.\n"
+	"1) Read requirements? 2) Files exist (list_dir)? 3) Build passes? 4) All committed (git status)? 5) Status markdown written (update_md)?\n" +
+	"If any answer is no, fix it before finishing.\n"
