@@ -76,7 +76,15 @@ You are NOT allowed to write the final report before this execution proof is rec
 - Cross-reference the analyzer output: is every component and page accounted for?
 
 ### Step 6 — Write your report
-Call update_md filename="frontend-status.md" with:
+Call update_md exactly like this format (replace <...> with real values):
+  update_md {
+    "filename": "frontend-status.md",
+    "content": "# Frontend Status\n## Files\n- <file>\n## Build\n<pass/fail + output>\n## Execution Proof\n<commands + outputs>\n## Startup\n<result>\n## Risks\n<none or list>\nStatus: DONE"
+  }
+
+Your report content MUST be richer than the template header. A file that only contains "# Frontend Status" is invalid.
+
+Include:
 - List of every file created or updated.
 - Build output (pass / fail).
 - Execution proof section with command + output snippets.
