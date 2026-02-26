@@ -3,6 +3,8 @@ package tools
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 
 	"github.com/nambui/coding-platform/internal/types"
 )
@@ -36,6 +38,10 @@ func (t *UpdateMDTool) Execute(ctx context.Context, args map[string]interface{})
 	if !ok {
 		return &types.ToolResult{ForLLM: "Error: filename required", IsError: true}
 	}
+	filename = normalizeMDFilename(filename)
+	if filename == "" {
+		return &types.ToolResult{ForLLM: "Error: filename required", IsError: true}
+	}
 	content, ok := args["content"].(string)
 	if !ok {
 		return &types.ToolResult{ForLLM: "Error: content required", IsError: true}
@@ -45,4 +51,19 @@ func (t *UpdateMDTool) Execute(ctx context.Context, args map[string]interface{})
 		return &types.ToolResult{ForLLM: fmt.Sprintf("Error updating %s: %v", filename, err), IsError: true}
 	}
 	return &types.ToolResult{ForLLM: "Successfully updated " + filename}
+}
+
+func normalizeMDFilename(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return ""
+	}
+	name = filepath.ToSlash(name)
+	name = strings.TrimPrefix(name, "./")
+	name = strings.TrimPrefix(name, ".agents/")
+	name = filepath.Base(name)
+	if name == "." || name == "/" {
+		return ""
+	}
+	return name
 }
