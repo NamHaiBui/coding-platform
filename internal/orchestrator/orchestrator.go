@@ -60,19 +60,20 @@ Format your response as a Markdown bullet list covering:
 
 // SessionState tracks the state of an active coding session
 type SessionState struct {
-	ID            string            `json:"id"`
-	WorkspacePath string            `json:"workspace_path"`
-	CurrentPhase  string            `json:"current_phase"`
-	LoopCount     int               `json:"loop_count"`
-	MaxLoops      int               `json:"max_loops"`
-	Status        string            `json:"status"`
-	HTMLContent   string            `json:"html_content,omitempty"`
-	Tasks         []*types.Task     `json:"tasks"`
-	TokenUsage    []TokenUsage      `json:"token_usage"`
-	UserMemory    *types.MemoryNode `json:"user_memory,omitempty"`
-	ProjectMemory *types.MemoryNode `json:"project_memory,omitempty"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
+	ID              string                 `json:"id"`
+	WorkspacePath   string                 `json:"workspace_path"`
+	CurrentPhase    string                 `json:"current_phase"`
+	LoopCount       int                    `json:"loop_count"`
+	MaxLoops        int                    `json:"max_loops"`
+	Status          string                 `json:"status"`
+	HTMLContent     string                 `json:"html_content,omitempty"`
+	Tasks           []*types.Task          `json:"tasks"`
+	TokenUsage      []TokenUsage           `json:"token_usage"`
+	UserMemory      *types.MemoryNode      `json:"user_memory,omitempty"`
+	ProjectMemory   *types.MemoryNode      `json:"project_memory,omitempty"`
+	DependencyGraph *types.DependencyGraph `json:"dependency_graph,omitempty"`
+	CreatedAt       time.Time              `json:"created_at"`
+	UpdatedAt       time.Time              `json:"updated_at"`
 }
 
 // TokenUsage represents cumulative token usage for a source (agent or total).
@@ -84,6 +85,32 @@ type TokenUsage struct {
 	CompletionTokens int     `json:"completion_tokens"`
 	TotalTokens      int     `json:"total_tokens"`
 	CostUSD          float64 `json:"cost_usd"`
+}
+
+// SessionSummary is a compact view used by CLI/API listings.
+type SessionSummary struct {
+	ID            string    `json:"id"`
+	WorkspacePath string    `json:"workspace_path"`
+	CurrentPhase  string    `json:"current_phase"`
+	Status        string    `json:"status"`
+	LoopCount     int       `json:"loop_count"`
+	MaxLoops      int       `json:"max_loops"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// CostSummary reports token/cost information with optional estimated fallback.
+type CostSummary struct {
+	SessionID         string  `json:"session_id"`
+	Provider          string  `json:"provider"`
+	Model             string  `json:"model"`
+	PromptTokens      int     `json:"prompt_tokens"`
+	CompletionTokens  int     `json:"completion_tokens"`
+	TotalTokens       int     `json:"total_tokens"`
+	ReportedCostUSD   float64 `json:"reported_cost_usd"`
+	EstimatedCostUSD  float64 `json:"estimated_cost_usd"`
+	CalibratedCostUSD float64 `json:"calibrated_cost_usd"`
+	UsedEstimate      bool    `json:"used_estimate"`
 }
 
 // CleanupPolicy determines when a session should be cleaned up.
@@ -101,6 +128,29 @@ func (NoopCleanupPolicy) ShouldCleanup(_ *SessionState, _ time.Time) bool {
 	return false
 }
 
+// ToolGovernancePolicy controls tool availability and context budgets by agent.
+type ToolGovernancePolicy struct {
+	AllowedToolsByAgent  map[string][]string
+	ContextBudgetByAgent map[string]int
+}
+
+func defaultToolGovernancePolicy() *ToolGovernancePolicy {
+	return &ToolGovernancePolicy{
+		AllowedToolsByAgent: map[string][]string{
+			"analyzer":       {"read_file", "list_dir", "update_md", "dependency_graph"},
+			"frontend_coder": {"read_file", "write_file", "list_dir", "update_md", "dependency_graph", "exec"},
+			"tester":         {"read_file", "list_dir", "update_md", "dependency_graph", "exec"},
+			"reviewer":       {"read_file", "list_dir", "update_md", "dependency_graph", "exec"},
+		},
+		ContextBudgetByAgent: map[string]int{
+			"analyzer":       3000,
+			"frontend_coder": 5000,
+			"tester":         3500,
+			"reviewer":       3500,
+		},
+	}
+}
+
 // Orchestrator manages the full multi-agent workflow
 type Orchestrator struct {
 	config            *config.Config
@@ -109,12 +159,15 @@ type Orchestrator struct {
 	router            *provider.Router
 	toolRegistry      *tools.ToolRegistry
 	analyzer          *agent.Analyzer
+	frontendCoder     *agent.FrontendCoder
 	backendCoder      *agent.BackendCoder
 	tester            *agent.Tester
 	reviewer          *agent.Reviewer
 	sessions          map[string]*SessionState
 	stateFilePath     string
 	cleanupPolicy     CleanupPolicy
+	toolPolicy        *ToolGovernancePolicy
+	dependencyGraphs  map[string]*types.DependencyGraph
 	initialUserMemory string // Loaded from file at startup
 	mu                sync.RWMutex
 }
@@ -129,6 +182,8 @@ func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manage
 	reg.Register(tools.NewReadFileTool(cfg.Workspace.BasePath))
 	reg.Register(tools.NewWriteFileTool(cfg.Workspace.BasePath))
 	reg.Register(tools.NewListDirTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewDependencyGraphTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewExecToolWithConfig(cfg.Workspace.BasePath, true, cfg))
 
 	reg.Register(tools.NewUpdateMDTool(func(sessionID, filename, content string) error {
 		return wsManager.WriteMDFile(sessionID, filename, content)
@@ -145,26 +200,57 @@ func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manage
 		}
 	}
 
+	// Build agent options – include skills directory when configured.
+	var agentOpts []agent.AgentOption
+	if cfg.Workspace.SkillsPath != "" {
+		agentOpts = append(agentOpts, agent.WithSkillsDir(cfg.Workspace.SkillsPath))
+		log.Printf("[orchestrator] Using workspace skills from %s", cfg.Workspace.SkillsPath)
+	}
+
 	o := &Orchestrator{
 		config:            cfg,
 		bus:               msgBus,
 		workspace:         wsManager,
 		router:            router,
 		toolRegistry:      reg,
-		analyzer:          agent.NewAnalyzer(router, reg),
-		backendCoder:      agent.NewBackendCoder(router, reg),
-		tester:            agent.NewTester(router, reg),
-		reviewer:          agent.NewReviewer(router, reg),
+		analyzer:          agent.NewAnalyzer(router, reg, agentOpts...),
+		frontendCoder:     agent.NewFrontendCoder(router, reg, agentOpts...),
+		backendCoder:      agent.NewBackendCoder(router, reg, agentOpts...),
+		tester:            agent.NewTester(router, reg, agentOpts...),
+		reviewer:          agent.NewReviewer(router, reg, agentOpts...),
 		sessions:          make(map[string]*SessionState),
 		stateFilePath:     filepath.Join(cfg.Workspace.BasePath, ".orchestrator", "sessions.json"),
 		cleanupPolicy:     NoopCleanupPolicy{},
+		toolPolicy:        defaultToolGovernancePolicy(),
+		dependencyGraphs:  make(map[string]*types.DependencyGraph),
 		initialUserMemory: initialUserMemory,
 	}
+	o.toolRegistry.SetAccessController(o)
+	o.toolRegistry.SetObserver(o)
+	o.applyToolPolicyToAgents()
 	if err := o.loadPersistedSessions(); err != nil {
 		log.Printf("[orchestrator] failed to load persisted sessions: %v", err)
 	}
 	go o.listenInbound()
 	return o
+}
+
+func (o *Orchestrator) applyToolPolicyToAgents() {
+	if o.toolPolicy == nil {
+		return
+	}
+	if limit, ok := o.toolPolicy.ContextBudgetByAgent["analyzer"]; ok {
+		o.analyzer.SetContextTokenLimit(limit)
+	}
+	if limit, ok := o.toolPolicy.ContextBudgetByAgent["frontend_coder"]; ok {
+		o.frontendCoder.SetContextTokenLimit(limit)
+	}
+	if limit, ok := o.toolPolicy.ContextBudgetByAgent["tester"]; ok {
+		o.tester.SetContextTokenLimit(limit)
+	}
+	if limit, ok := o.toolPolicy.ContextBudgetByAgent["reviewer"]; ok {
+		o.reviewer.SetContextTokenLimit(limit)
+	}
 }
 
 // CreateSession initialises a new coding session
@@ -198,19 +284,26 @@ func (o *Orchestrator) CreateSession(ctx context.Context, htmlContent string) (s
 		ID:            id,
 		WorkspacePath: wsPath,
 		CurrentPhase:  "initialization",
-		MaxLoops:      5,
+		MaxLoops:      20,
 		Status:        "created",
 		HTMLContent:   htmlContent,
 		Tasks:         o.defaultTasks(id),
 		TokenUsage:    o.defaultTokenUsage(),
 		UserMemory:    userMemory,
 		ProjectMemory: projectMemory,
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
+		DependencyGraph: &types.DependencyGraph{
+			WorkspacePath: wsPath,
+			UpdatedAt:     time.Now(),
+			Nodes:         []types.GraphNode{},
+			Edges:         []types.GraphEdge{},
+		},
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
 	}
 
 	o.mu.Lock()
 	o.sessions[id] = state
+	o.dependencyGraphs[id] = state.DependencyGraph
 	o.persistSessionsLocked()
 	o.mu.Unlock()
 
@@ -241,6 +334,111 @@ func (o *Orchestrator) GetTasks(_ context.Context, id string) ([]*types.Task, er
 	return s.Tasks, nil
 }
 
+// ListSessions returns a compact list of all persisted orchestrator sessions.
+func (o *Orchestrator) ListSessions(_ context.Context) ([]SessionSummary, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	items := make([]SessionSummary, 0, len(o.sessions))
+	for _, s := range o.sessions {
+		if s == nil {
+			continue
+		}
+		items = append(items, SessionSummary{
+			ID:            s.ID,
+			WorkspacePath: s.WorkspacePath,
+			CurrentPhase:  s.CurrentPhase,
+			Status:        s.Status,
+			LoopCount:     s.LoopCount,
+			MaxLoops:      s.MaxLoops,
+			CreatedAt:     s.CreatedAt,
+			UpdatedAt:     s.UpdatedAt,
+		})
+	}
+	return items, nil
+}
+
+// GetMemoryTree returns a clone of the session memory hierarchy rooted at user memory.
+func (o *Orchestrator) GetMemoryTree(_ context.Context, id string) (*types.MemoryNode, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	s, ok := o.sessions[id]
+	if !ok {
+		return nil, fmt.Errorf("session not found: %s", id)
+	}
+	if s.UserMemory == nil {
+		return nil, fmt.Errorf("memory tree not initialized for session: %s", id)
+	}
+	return cloneMemoryNode(s.UserMemory), nil
+}
+
+// GetDependencyGraph returns the session dependency graph snapshot.
+func (o *Orchestrator) GetDependencyGraph(_ context.Context, id string) (*types.DependencyGraph, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if _, ok := o.sessions[id]; !ok {
+		return nil, fmt.Errorf("session not found: %s", id)
+	}
+	g, ok := o.dependencyGraphs[id]
+	if !ok || g == nil {
+		return &types.DependencyGraph{WorkspacePath: o.config.Workspace.BasePath, UpdatedAt: time.Now()}, nil
+	}
+	clone := *g
+	clone.Nodes = append([]types.GraphNode(nil), g.Nodes...)
+	clone.Edges = append([]types.GraphEdge(nil), g.Edges...)
+	return &clone, nil
+}
+
+// GetCostSummary returns calibrated token/cost information for a session.
+func (o *Orchestrator) GetCostSummary(_ context.Context, id string) (*CostSummary, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	s, ok := o.sessions[id]
+	if !ok {
+		return nil, fmt.Errorf("session not found: %s", id)
+	}
+
+	summary := &CostSummary{SessionID: id}
+	for _, item := range s.TokenUsage {
+		if item.Source != "total" {
+			continue
+		}
+		summary.Provider = item.Provider
+		summary.Model = item.Model
+		summary.PromptTokens = item.PromptTokens
+		summary.CompletionTokens = item.CompletionTokens
+		summary.TotalTokens = item.TotalTokens
+		summary.ReportedCostUSD = item.CostUSD
+		break
+	}
+
+	estimated := estimateModelCostUSD(summary.Model, summary.PromptTokens, summary.CompletionTokens)
+	summary.EstimatedCostUSD = estimated
+	summary.CalibratedCostUSD = summary.ReportedCostUSD
+	if summary.CalibratedCostUSD <= 0 && estimated > 0 {
+		summary.CalibratedCostUSD = estimated
+		summary.UsedEstimate = true
+	}
+	return summary, nil
+}
+
+func estimateModelCostUSD(model string, promptTokens, completionTokens int) float64 {
+	pricingPerM := map[string]struct{ in, out float64 }{
+		"gpt-4o":            {in: 5.0, out: 15.0},
+		"gpt-4o-mini":       {in: 0.15, out: 0.6},
+		"gpt-4.1":           {in: 2.0, out: 8.0},
+		"gpt-4.1-mini":      {in: 0.4, out: 1.6},
+		"claude-3-5-sonnet": {in: 3.0, out: 15.0},
+		"claude-3-7-sonnet": {in: 3.0, out: 15.0},
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	for key, p := range pricingPerM {
+		if strings.Contains(m, key) {
+			return (float64(promptTokens)/1_000_000.0)*p.in + (float64(completionTokens)/1_000_000.0)*p.out
+		}
+	}
+	return 0
+}
+
 // listenInbound routes inbound messages to the appropriate phase handler
 func (o *Orchestrator) listenInbound() {
 	ch := o.bus.Subscribe(bus.MessageTypeInbound)
@@ -267,6 +465,8 @@ func (o *Orchestrator) routeMessage(ctx context.Context, msg bus.Message) {
 		o.bus.PublishOutbound(msg.SessionID, "Execution in progress…", nil)
 	case "awaiting_user_review":
 		o.phaseUserReview(ctx, state, msg.Content)
+	case "requires_human":
+		o.bus.PublishOutbound(msg.SessionID, "Human feedback required. Please provide your input.", nil)
 	default:
 		o.bus.PublishOutbound(msg.SessionID, fmt.Sprintf("Unknown phase: %s", state.CurrentPhase), nil)
 	}
@@ -287,6 +487,12 @@ func (o *Orchestrator) phaseAnalyze(ctx context.Context, state *SessionState) {
 			o.setPhase(state, "initialization")
 			return
 		}
+		if err := o.requireReport(state.ID, ".agents/analyzer-output.md", "# Analyzer Output"); err != nil {
+			o.setTaskStatus(state.ID, "analyze", types.TaskStatusFailed, err.Error())
+			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Analysis report missing/invalid: %v", err), nil)
+			o.setPhase(state, "initialization")
+			return
+		}
 		o.recordUsage(state.ID, "analyzer", result.Usage)
 		o.setTaskStatus(state.ID, "analyze", types.TaskStatusDone, "Analysis complete")
 		o.setPhase(state, "confirmation_pending")
@@ -304,6 +510,7 @@ func (o *Orchestrator) phaseAnalyze(ctx context.Context, state *SessionState) {
 
 // phaseConfirm handles user confirmation before execution
 func (o *Orchestrator) phaseConfirm(ctx context.Context, state *SessionState, content string) {
+
 	switch content {
 	case "proceed", "yes", "y":
 		o.setPhase(state, "executing")
@@ -443,6 +650,8 @@ func (o *Orchestrator) recordProjectActivity(ctx context.Context, state *Session
 	state.ProjectMemory.TokenCount += len(strings.Fields(entry))
 	tokenCount := state.ProjectMemory.TokenCount
 	threshold := state.ProjectMemory.TokenThreshold
+	state.UpdatedAt = time.Now()
+	o.persistSessionsLocked()
 
 	o.mu.Unlock()
 
@@ -463,7 +672,24 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		o.mu.Unlock()
 		log.Printf("[orchestrator] session=%s loop=%d/%d", state.ID, state.LoopCount, state.MaxLoops)
 
-		o.bus.PublishOutbound(state.ID, fmt.Sprintf("🧩 Loop %d — Frontend coder disabled; validating current setup…", state.LoopCount), nil)
+		o.setTaskStatus(state.ID, "frontend", types.TaskStatusFrontend, fmt.Sprintf("Loop %d", state.LoopCount))
+		o.bus.PublishAgent(state.ID, "frontend_coder", "Generating frontend…", map[string]interface{}{"loop": state.LoopCount})
+		o.bus.PublishOutbound(state.ID, fmt.Sprintf("🧩 Loop %d — Generating frontend…", state.LoopCount), nil)
+		frontendUsage, err := o.frontendCoder.Generate(ctx, &agent.FrontendCoderContext{SessionID: state.ID})
+		if err != nil {
+			o.setTaskStatus(state.ID, "frontend", types.TaskStatusFailed, err.Error())
+			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Frontend generation failed: %v", err), nil)
+			continue
+		}
+		o.recordUsage(state.ID, "frontend_coder", frontendUsage)
+		if err := o.requireReport(state.ID, ".agents/frontend-status.md", "# Frontend Status"); err != nil {
+			o.setTaskStatus(state.ID, "frontend", types.TaskStatusFailed, err.Error())
+			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Frontend status report missing/invalid: %v", err), nil)
+			o.recordProjectActivity(ctx, state, "orchestrator", "frontend_coder report missing/invalid")
+			continue
+		}
+		o.setTaskStatus(state.ID, "frontend", types.TaskStatusDone, "Frontend generation complete")
+		o.recordProjectActivity(ctx, state, "frontend_coder", "Frontend generated")
 
 		// --- Backend --- (temporarily disabled)
 		// o.bus.PublishAgent(state.ID, "backend_coder", "Generating backend…", map[string]interface{}{"loop": state.LoopCount})
@@ -472,7 +698,7 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		// 	o.bus.PublishOutbound(state.ID, fmt.Sprintf("Backend failed: %v", err), nil)
 		// 	continue
 		// }
-		o.setTaskStatus(state.ID, "backend", types.TaskStatusDone, "Skipped real backend generation; backend interactions may be mocked/stubbed")
+		o.setTaskStatus(state.ID, "backend", types.TaskStatusDone, "Backend coder is disabled; backend interactions may be mocked/stubbed")
 
 		// --- Test ---
 		o.setTaskStatus(state.ID, "testing", types.TaskStatusTesting, fmt.Sprintf("Loop %d", state.LoopCount))
@@ -485,7 +711,17 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 			continue
 		}
 		o.recordUsage(state.ID, "tester", testResult.Usage)
-		if testResult.Passed {
+		testPassed, testerErr := o.evaluateTesterReport(state.ID)
+		if testerErr != nil {
+			o.setTaskStatus(state.ID, "testing", types.TaskStatusFailed, testerErr.Error())
+			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Tester report invalid: %v", testerErr), nil)
+			o.recordProjectActivity(ctx, state, "orchestrator", "tester report missing/invalid")
+			continue
+		}
+		if testResult.Passed != testPassed {
+			o.appendOrchestratorLog(state.ID, fmt.Sprintf("Tester output mismatch (raw=%t report=%t). Using report as source of truth.", testResult.Passed, testPassed))
+		}
+		if testPassed {
 			o.setTaskStatus(state.ID, "testing", types.TaskStatusDone, "Tests passed")
 			o.recordProjectActivity(ctx, state, "tester", "Tests passed")
 		} else {
@@ -504,7 +740,18 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		}
 		o.recordUsage(state.ID, "reviewer", reviewResult.Usage)
 
-		if reviewResult.ReadyForProduction {
+		reviewReady, reviewErr := o.evaluateReviewerReport(state.ID)
+		if reviewErr != nil {
+			o.setTaskStatus(state.ID, "review", types.TaskStatusFailed, reviewErr.Error())
+			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Reviewer report invalid: %v", reviewErr), nil)
+			o.recordProjectActivity(ctx, state, "orchestrator", "reviewer report missing/invalid")
+			continue
+		}
+		if reviewResult.ReadyForProduction != reviewReady {
+			o.appendOrchestratorLog(state.ID, fmt.Sprintf("Reviewer output mismatch (raw=%t report=%t). Using report as source of truth.", reviewResult.ReadyForProduction, reviewReady))
+		}
+
+		if reviewReady {
 			o.setTaskStatus(state.ID, "review", types.TaskStatusDone, "Ready for production")
 			o.recordProjectActivity(ctx, state, "reviewer", "Review passed — ready for production")
 		} else {
@@ -512,7 +759,8 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 			o.recordProjectActivity(ctx, state, "reviewer", "Review found blocking issues")
 		}
 
-		if testResult.Passed && reviewResult.ReadyForProduction {
+		if testPassed && reviewReady {
+			o.appendOrchestratorLog(state.ID, "Orchestrator checked tester/reviewer reports and validated final result")
 			o.recordProjectActivity(ctx, state, "orchestrator", fmt.Sprintf("Loop %d complete — all tests passed, ready for production", state.LoopCount))
 			o.setPhase(state, "awaiting_user_review")
 			o.setStatus(state, "awaiting_review")
@@ -573,6 +821,181 @@ func (o *Orchestrator) summarizeProjectMemory(ctx context.Context, state *Sessio
 	log.Printf("[orchestrator] Project memory summarized for session=%s", state.ID)
 }
 
+// AllowTool enforces orchestrator policy for agent tool usage.
+func (o *Orchestrator) AllowTool(agentName, toolName string, _ map[string]any) (bool, string) {
+	o.mu.RLock()
+	policy := o.toolPolicy
+	o.mu.RUnlock()
+	if policy == nil {
+		return true, ""
+	}
+	allowedTools, ok := policy.AllowedToolsByAgent[agentName]
+	if !ok || len(allowedTools) == 0 {
+		// Unknown agent falls back to allow-all for backward compatibility.
+		return true, ""
+	}
+	for _, allowed := range allowedTools {
+		if allowed == toolName {
+			return true, ""
+		}
+	}
+	return false, "not in allowed tool scope"
+}
+
+// BeforeToolExecution receives pre-execution hooks from the tool registry.
+func (o *Orchestrator) BeforeToolExecution(ctx context.Context, agentName, toolName string, args map[string]any) {
+	sessionID, _ := ctx.Value("session_id").(string)
+	o.bus.PublishAgent(sessionID, agentName, "tool_start", map[string]any{
+		"tool": toolName,
+		"args": args,
+	})
+}
+
+// AfterToolExecution receives post-execution hooks from the tool registry.
+func (o *Orchestrator) AfterToolExecution(ctx context.Context, agentName, toolName string, args map[string]any, result *types.ToolResult) {
+	sessionID := ""
+	if v, ok := ctx.Value("session_id").(string); ok {
+		sessionID = v
+	}
+
+	if sessionID == "" {
+		return
+	}
+
+	graph := o.ensureDependencyGraph(sessionID)
+	now := time.Now()
+
+	maybePath := ""
+	if p, ok := args["path"].(string); ok {
+		maybePath = filepath.ToSlash(p)
+	}
+
+	switch toolName {
+	case "read_file", "write_file", "edit_file":
+		if maybePath == "" {
+			break
+		}
+		nodeID := "file:" + maybePath
+		o.upsertGraphNode(graph, types.GraphNode{ID: nodeID, Type: "file", Path: maybePath, Label: filepath.Base(maybePath)})
+		edgeType := "reads"
+		if toolName == "write_file" || toolName == "edit_file" {
+			edgeType = "writes"
+		}
+		o.upsertGraphEdge(graph, types.GraphEdge{From: "agent:" + agentName, To: nodeID, Type: edgeType})
+	case "dependency_graph":
+		if result != nil && result.Metadata != nil {
+			if snapshot, ok := result.Metadata["dependency_graph"].(*types.DependencyGraph); ok && snapshot != nil {
+				o.mergeDependencyGraph(graph, snapshot)
+			}
+		}
+	}
+
+	graph.UpdatedAt = now
+	o.mu.Lock()
+	if s, ok := o.sessions[sessionID]; ok && s != nil {
+		s.DependencyGraph = graph
+		s.UpdatedAt = now
+		o.persistSessionsLocked()
+	}
+	o.mu.Unlock()
+	o.bus.PublishKanban(sessionID, map[string]interface{}{
+		"action": "dependency_graph_update",
+		"nodes":  len(graph.Nodes),
+		"edges":  len(graph.Edges),
+	})
+}
+
+func (o *Orchestrator) ensureDependencyGraph(sessionID string) *types.DependencyGraph {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if existing, ok := o.dependencyGraphs[sessionID]; ok && existing != nil {
+		return existing
+	}
+	workspacePath := o.config.Workspace.BasePath
+	if s, ok := o.sessions[sessionID]; ok && s != nil && s.WorkspacePath != "" {
+		if s.DependencyGraph != nil {
+			o.dependencyGraphs[sessionID] = s.DependencyGraph
+			return s.DependencyGraph
+		}
+		workspacePath = s.WorkspacePath
+	}
+	g := &types.DependencyGraph{
+		WorkspacePath: workspacePath,
+		UpdatedAt:     time.Now(),
+		Nodes:         []types.GraphNode{},
+		Edges:         []types.GraphEdge{},
+	}
+	o.dependencyGraphs[sessionID] = g
+	if s, ok := o.sessions[sessionID]; ok && s != nil {
+		s.DependencyGraph = g
+		s.UpdatedAt = time.Now()
+		o.persistSessionsLocked()
+	}
+	return g
+}
+
+func (o *Orchestrator) upsertGraphNode(graph *types.DependencyGraph, node types.GraphNode) {
+	for i := range graph.Nodes {
+		if graph.Nodes[i].ID == node.ID {
+			if node.Metadata != nil {
+				graph.Nodes[i].Metadata = node.Metadata
+			}
+			if node.Path != "" {
+				graph.Nodes[i].Path = node.Path
+			}
+			if node.Label != "" {
+				graph.Nodes[i].Label = node.Label
+			}
+			if node.Type != "" {
+				graph.Nodes[i].Type = node.Type
+			}
+			return
+		}
+	}
+	graph.Nodes = append(graph.Nodes, node)
+}
+
+func (o *Orchestrator) upsertGraphEdge(graph *types.DependencyGraph, edge types.GraphEdge) {
+	for i := range graph.Edges {
+		e := graph.Edges[i]
+		if e.From == edge.From && e.To == edge.To && e.Type == edge.Type {
+			if edge.Metadata != nil {
+				graph.Edges[i].Metadata = edge.Metadata
+			}
+			return
+		}
+	}
+	graph.Edges = append(graph.Edges, edge)
+}
+
+func (o *Orchestrator) mergeDependencyGraph(target, source *types.DependencyGraph) {
+	for _, n := range source.Nodes {
+		o.upsertGraphNode(target, n)
+	}
+	for _, e := range source.Edges {
+		o.upsertGraphEdge(target, e)
+	}
+}
+
+func cloneMemoryNode(node *types.MemoryNode) *types.MemoryNode {
+	if node == nil {
+		return nil
+	}
+	out := &types.MemoryNode{
+		Level:          node.Level,
+		Summary:        node.Summary,
+		RecentActivity: append([]types.Message(nil), node.RecentActivity...),
+		TokenCount:     node.TokenCount,
+		TokenThreshold: node.TokenThreshold,
+		PromptTemplate: node.PromptTemplate,
+		SubNodes:       make([]*types.MemoryNode, 0, len(node.SubNodes)),
+	}
+	for _, child := range node.SubNodes {
+		out.SubNodes = append(out.SubNodes, cloneMemoryNode(child))
+	}
+	return out
+}
+
 func (o *Orchestrator) setPhase(state *SessionState, phase string) {
 	o.mu.Lock()
 	state.CurrentPhase = phase
@@ -597,6 +1020,60 @@ func (o *Orchestrator) appendOrchestratorLog(id, msg string) {
 	_ = o.workspace.AppendMDFile(id, ".agents/orchestrator.md", entry)
 }
 
+func (o *Orchestrator) requireReport(sessionID, relPath, defaultHeader string) error {
+	content, err := o.workspace.ReadMDFile(sessionID, relPath)
+	if err != nil {
+		return fmt.Errorf("failed reading %s: %w", relPath, err)
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return fmt.Errorf("report %s is empty", relPath)
+	}
+	if strings.EqualFold(trimmed, strings.TrimSpace(defaultHeader)) {
+		return fmt.Errorf("report %s was not updated from template", relPath)
+	}
+	return nil
+}
+
+func (o *Orchestrator) evaluateTesterReport(sessionID string) (bool, error) {
+	if err := o.requireReport(sessionID, ".agents/tester-report.md", "# Test Report"); err != nil {
+		return false, err
+	}
+	content, err := o.workspace.ReadMDFile(sessionID, ".agents/tester-report.md")
+	if err != nil {
+		return false, fmt.Errorf("failed reading tester report: %w", err)
+	}
+	lower := strings.ToLower(content)
+	if strings.Contains(lower, "tests passed") {
+		return true, nil
+	}
+	if strings.Contains(lower, "tests failed") {
+		return false, nil
+	}
+	return false, fmt.Errorf("tester report must end with 'Tests passed' or 'Tests failed: N'")
+}
+
+func (o *Orchestrator) evaluateReviewerReport(sessionID string) (bool, error) {
+	if err := o.requireReport(sessionID, ".agents/reviewer-feedback.md", "# Reviewer Feedback"); err != nil {
+		return false, err
+	}
+	content, err := o.workspace.ReadMDFile(sessionID, ".agents/reviewer-feedback.md")
+	if err != nil {
+		return false, fmt.Errorf("failed reading reviewer report: %w", err)
+	}
+	lower := strings.ToLower(content)
+	if strings.Contains(lower, "no issues found") {
+		return true, nil
+	}
+	if strings.Contains(lower, "critical: 0") {
+		return true, nil
+	}
+	if strings.Contains(lower, "critical:") {
+		return false, nil
+	}
+	return false, fmt.Errorf("reviewer report must include 'No issues found' or 'Critical: N'")
+}
+
 func (o *Orchestrator) archiveReports(id string) {
 	for _, f := range []string{".agents/tester-report.md", ".agents/reviewer-feedback.md"} {
 		_ = o.workspace.ArchiveFile(id, f)
@@ -607,7 +1084,8 @@ func (o *Orchestrator) defaultTasks(sessionID string) []*types.Task {
 	now := time.Now()
 	return []*types.Task{
 		{ID: "analyze", SessionID: sessionID, Title: "Analyze HTML", Description: "Extract components, pages and API needs", Status: types.TaskStatusBacklog, AgentID: "analyzer", CreatedAt: now, UpdatedAt: now},
-		{ID: "backend", SessionID: sessionID, Title: "Backend integration", Description: "Use mocked/stubbed backend interactions for now", Status: types.TaskStatusBacklog, AgentID: "backend_coder", CreatedAt: now, UpdatedAt: now},
+		{ID: "frontend", SessionID: sessionID, Title: "Generate frontend", Description: "Generate frontend UI from analyzer output", Status: types.TaskStatusBacklog, AgentID: "frontend_coder", CreatedAt: now, UpdatedAt: now},
+		{ID: "backend", SessionID: sessionID, Title: "Backend integration (disabled)", Description: "Backend coder disabled; use mocked/stubbed backend interactions", Status: types.TaskStatusBacklog, AgentID: "backend_coder", CreatedAt: now, UpdatedAt: now},
 		{ID: "testing", SessionID: sessionID, Title: "Test application workflow", Description: "Run deterministic checks and collect results", Status: types.TaskStatusBacklog, AgentID: "tester", CreatedAt: now, UpdatedAt: now},
 		{ID: "review", SessionID: sessionID, Title: "Review UI quality", Description: "Review visual issues and responsiveness", Status: types.TaskStatusBacklog, AgentID: "reviewer", CreatedAt: now, UpdatedAt: now},
 	}
@@ -730,16 +1208,23 @@ func (o *Orchestrator) setTaskStatus(sessionID, taskID string, status types.Task
 
 func (o *Orchestrator) loadPersistedSessions() error {
 	data, err := os.ReadFile(o.stateFilePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	stored := make(map[string]*SessionState)
+	if err == nil {
+		if unmarshalErr := json.Unmarshal(data, &stored); unmarshalErr != nil {
+			return unmarshalErr
 		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 
-	var stored map[string]*SessionState
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return err
+	discovered, discoverErr := o.discoverSessionStatesFromWorkspace()
+	if discoverErr != nil {
+		log.Printf("[orchestrator] session discovery warning: %v", discoverErr)
+	}
+	for id, s := range discovered {
+		if _, exists := stored[id]; !exists {
+			stored[id] = s
+		}
 	}
 
 	o.mu.Lock()
@@ -748,7 +1233,90 @@ func (o *Orchestrator) loadPersistedSessions() error {
 		stored = make(map[string]*SessionState)
 	}
 	o.sessions = stored
+	o.dependencyGraphs = make(map[string]*types.DependencyGraph, len(stored))
+	for id, s := range stored {
+		if s != nil && s.DependencyGraph != nil {
+			o.dependencyGraphs[id] = s.DependencyGraph
+		}
+	}
 	return nil
+}
+
+func (o *Orchestrator) discoverSessionStatesFromWorkspace() (map[string]*SessionState, error) {
+	entries, err := os.ReadDir(o.config.Workspace.BasePath)
+	if err != nil {
+		return nil, err
+	}
+
+	discovered := make(map[string]*SessionState)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || name == "frontend" || name == "backend" || name == "contracts" || name == "sandbox" || name == "archive" {
+			continue
+		}
+
+		sessionDir := filepath.Join(o.config.Workspace.BasePath, name)
+		if !isSessionWorkspaceDir(sessionDir) {
+			continue
+		}
+
+		createdAt, updatedAt := discoverSessionTimestamps(sessionDir)
+		discovered[name] = &SessionState{
+			ID:            name,
+			WorkspacePath: sessionDir,
+			CurrentPhase:  "unknown",
+			LoopCount:     0,
+			MaxLoops:      20,
+			Status:        "discovered",
+			Tasks:         o.defaultTasks(name),
+			TokenUsage:    o.defaultTokenUsage(),
+			CreatedAt:     createdAt,
+			UpdatedAt:     updatedAt,
+		}
+	}
+
+	return discovered, nil
+}
+
+func isSessionWorkspaceDir(sessionDir string) bool {
+	agentsDir := filepath.Join(sessionDir, ".agents")
+	if info, err := os.Stat(agentsDir); err != nil || !info.IsDir() {
+		return false
+	}
+	markers := []string{
+		filepath.Join(agentsDir, "orchestrator.md"),
+		filepath.Join(agentsDir, "analyzer-output.md"),
+		filepath.Join(agentsDir, "frontend-status.md"),
+	}
+	for _, marker := range markers {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func discoverSessionTimestamps(sessionDir string) (time.Time, time.Time) {
+	now := time.Now()
+	updatedAt := now
+	createdAt := now
+
+	if info, err := os.Stat(sessionDir); err == nil {
+		updatedAt = info.ModTime()
+		createdAt = info.ModTime()
+	}
+
+	if info, err := os.Stat(filepath.Join(sessionDir, ".agents", "orchestrator.md")); err == nil {
+		if info.ModTime().After(updatedAt) {
+			updatedAt = info.ModTime()
+		}
+		createdAt = info.ModTime()
+	}
+
+	return createdAt, updatedAt
 }
 
 func (o *Orchestrator) persistSessionsLocked() {
@@ -817,6 +1385,7 @@ func (o *Orchestrator) cleanupSession(sessionID string) {
 		return
 	}
 	delete(o.sessions, sessionID)
+	delete(o.dependencyGraphs, sessionID)
 	o.persistSessionsLocked()
 
 	if err := os.RemoveAll(filepath.Join(o.config.Workspace.BasePath, sessionID)); err != nil {
