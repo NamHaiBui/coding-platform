@@ -23,14 +23,20 @@ func TestReviewer_BuildSystemPrompt(t *testing.T) {
 	if !strings.Contains(prompt, "test-session") {
 		t.Error("system prompt should contain the session ID")
 	}
-	if !strings.Contains(prompt, "senior code reviewer") {
-		t.Error("system prompt should mention senior code reviewer role")
+	if !strings.Contains(prompt, "Senior Code Reviewer") {
+		t.Error("system prompt should mention Senior Code Reviewer role")
 	}
 	if !strings.Contains(prompt, "tester-report.md") {
 		t.Error("system prompt should reference tester report")
 	}
 	if !strings.Contains(prompt, "Critical") {
 		t.Error("system prompt should mention severity classification")
+	}
+	if !strings.Contains(prompt, "Communication Style") {
+		t.Error("system prompt should include layman communication style")
+	}
+	if !strings.Contains(prompt, "Available Tools") {
+		t.Error("system prompt should include tool reference")
 	}
 }
 

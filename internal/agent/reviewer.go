@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nambui/coding-platform/internal/agent/prompts"
 	"github.com/nambui/coding-platform/internal/tools"
 	"github.com/nambui/coding-platform/internal/types"
 )
@@ -33,21 +34,11 @@ func NewReviewer(provider ChatProvider, registry *tools.ToolRegistry, opts ...Ag
 
 // BuildSystemPrompt generates the system prompt for the given context.
 func (r *Reviewer) BuildSystemPrompt(rctx *ReviewerContext) string {
-	return fmt.Sprintf(`You are a senior code reviewer. Session workspace root: "%s/".
-Your review must include BOTH test outcomes and actual UI quality.
-
-Steps:
-1. Read %s/.agents/tester-report.md.
-2. Review frontend source files under %s/frontend for visual bugs and responsiveness issues.
-   - Check layout overflow/clipping, spacing consistency, typography scale, color contrast, and interactive states.
-   - Check responsiveness at mobile/tablet/desktop breakpoints and identify breakpoints that can break the UI.
-3. If no blocking issues remain, write "No issues found" to reviewer-feedback.md and stop.
-4. Otherwise write structured fix instructions to .agents/reviewer-feedback.md using update_md.
-
-Classify findings as Critical / Major / Minor.
-For each finding include: file path, line reference, root cause, and exact code-level fix.
-End your response with "Critical: N" (number of critical issues remaining).`,
-		rctx.SessionID, rctx.SessionID, rctx.SessionID)
+	return prompts.BuildReviewerPrompt(rctx.SessionID) + r.SkillsContext(
+		"coding_pattern/coding_patterns",
+		"coding_pattern/coding_standarads",
+		"front_end_pattern/front_end_pattern",
+	)
 }
 
 // Review runs the code review agent.

@@ -13,6 +13,7 @@ type Tool interface {
 	Execute(ctx context.Context, args map[string]interface{}) *types.ToolResult
 }
 
+// Tools that need access to agent context (e.g. current working directory, previous tool calls, etc.) can implement this interface. The agent will call SetContext before execution.
 type ContextualTool interface {
 	Tool
 	SetContext(channel, chatID string)
@@ -39,6 +40,18 @@ type AsyncTool interface {
 	Tool
 	// SetCallback ensures that a callback function to be called when the async process ends.
 	SetCallback(callback AsyncCallback)
+}
+
+// ToolAccessController can allow or deny a tool call for a given agent.
+// Return allowed=false with a non-empty reason to explain the rejection.
+type ToolAccessController interface {
+	AllowTool(agentName, toolName string, args map[string]any) (allowed bool, reason string)
+}
+
+// ToolExecutionObserver receives tool execution lifecycle events.
+type ToolExecutionObserver interface {
+	BeforeToolExecution(ctx context.Context, agentName, toolName string, args map[string]any)
+	AfterToolExecution(ctx context.Context, agentName, toolName string, args map[string]any, result *types.ToolResult)
 }
 
 func ToolSchema(tool Tool) map[string]any {

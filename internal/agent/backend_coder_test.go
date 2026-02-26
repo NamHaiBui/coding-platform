@@ -20,17 +20,26 @@ func TestBackendCoder_BuildSystemPrompt(t *testing.T) {
 
 	prompt := b.BuildSystemPrompt(bctx)
 
-	if !strings.Contains(prompt, "Go backend") {
-		t.Error("system prompt should mention Go backend")
+	if !strings.Contains(prompt, "Go backend") && !strings.Contains(prompt, "Backend Developer") {
+		t.Error("system prompt should mention Go backend or Backend Developer role")
 	}
 	if !strings.Contains(prompt, "Fiber") {
 		t.Error("system prompt should mention Fiber framework")
 	}
-	if !strings.Contains(prompt, "contracts/api.json") {
-		t.Error("system prompt should reference API contract")
+	if !strings.Contains(prompt, "analyzer-output.md") {
+		t.Error("system prompt should reference analyzer output")
 	}
 	if !strings.Contains(prompt, "backend-status.md") {
 		t.Error("system prompt should reference status output file")
+	}
+	if !strings.Contains(prompt, "Git Commit Policy") {
+		t.Error("system prompt should include git commit policy")
+	}
+	if !strings.Contains(prompt, "Build") {
+		t.Error("system prompt should include build-fix workflow")
+	}
+	if !strings.Contains(prompt, "Communication Style") {
+		t.Error("system prompt should include layman communication style")
 	}
 }
 

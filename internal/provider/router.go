@@ -22,7 +22,7 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 	for name, providerCfg := range cfg.LLM.Providers {
 		var p types.LLMProvider
 		switch providerCfg.Type {
-		case "openai", "anthropic", "azure", "ollama", "vllm":
+		case "openai", "anthropic", "azure", "ollama", "vllm", "llama.cpp":
 			p = NewOpenAICompatibleProvider(
 				providerCfg.Endpoint,
 				providerCfg.APIKey,

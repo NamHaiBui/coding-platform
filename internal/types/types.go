@@ -128,6 +128,44 @@ type MemoryNode struct {
 	SubNodes       []*MemoryNode `json:"sub_nodes,omitempty"` // Child memories (e.g., Project has Agent nodes)
 }
 
+// GraphNode represents a node in the dependency knowledge graph.
+type GraphNode struct {
+	ID       string                 `json:"id"`
+	Type     string                 `json:"type"` // file, module, package, service, tool
+	Path     string                 `json:"path,omitempty"`
+	Label    string                 `json:"label,omitempty"`
+	Metadata map[string]interface{} `json:"metadata,omitempty"`
+}
+
+// GraphEdge represents a directed relationship between graph nodes.
+type GraphEdge struct {
+	From     string                 `json:"from"`
+	To       string                 `json:"to"`
+	Type     string                 `json:"type"` // imports, reads, writes, calls, depends_on
+	Metadata map[string]interface{} `json:"metadata,omitempty"`
+}
+
+// DependencyGraph stores nodes/edges discovered across a workspace.
+type DependencyGraph struct {
+	WorkspacePath string      `json:"workspace_path"`
+	UpdatedAt     time.Time   `json:"updated_at"`
+	Nodes         []GraphNode `json:"nodes"`
+	Edges         []GraphEdge `json:"edges"`
+}
+
+// DependencyGraphEvent represents an incremental graph mutation emitted by agents/tools.
+type DependencyGraphEvent struct {
+	SessionID string                 `json:"session_id,omitempty"`
+	AgentID   string                 `json:"agent_id,omitempty"`
+	ToolName  string                 `json:"tool_name,omitempty"`
+	Action    string                 `json:"action"` // upsert_node, upsert_edge, snapshot
+	Node      *GraphNode             `json:"node,omitempty"`
+	Edge      *GraphEdge             `json:"edge,omitempty"`
+	Graph     *DependencyGraph       `json:"graph,omitempty"`
+	Metadata  map[string]interface{} `json:"metadata,omitempty"`
+	Timestamp time.Time              `json:"timestamp"`
+}
+
 // AgentStatus represents the current status of an agent
 type AgentStatus string
 

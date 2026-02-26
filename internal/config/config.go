@@ -52,6 +52,7 @@ type ServerConfig struct {
 type WorkspaceConfig struct {
 	BasePath       string `json:"base_path"`
 	UserMemoryPath string `json:"user_memory_path"`
+	SkillsPath     string `json:"skills_path"` // path to workspace_skills directory
 }
 
 type LLMConfig struct {
@@ -60,7 +61,7 @@ type LLMConfig struct {
 }
 
 type Provider struct {
-	Type      string            `json:"type"` // openai, anthropic, azure, bedrock, vertexai, ollama
+	Type      string            `json:"type"` // openai, anthropic, azure, bedrock, vertexai, ollama, llama.cpp, vllm
 	Endpoint  string            `json:"endpoint"`
 	APIKey    string            `json:"api_key"`
 	Model     string            `json:"model"`
@@ -110,14 +111,15 @@ func defaultConfig() *Config {
 		Workspace: WorkspaceConfig{
 			BasePath:       filepath.Join(home, ".coding-platform", "workspace"),
 			UserMemoryPath: filepath.Join(home, ".coding-platform", "user_memory.md"),
+			SkillsPath:     "./workspace_skills",
 		},
 		LLM: LLMConfig{
-			DefaultProvider: "ollama",
+			DefaultProvider: "llama.cpp",
 			Providers: map[string]Provider{
-				"ollama": {
-					Type:      "ollama",
+				"llama.cpp": {
+					Type:      "llama.cpp",
 					Endpoint:  "http://localhost:8001/v1",
-					Model:     "qwen3-coder-next",
+					Model:     "Qwen-3-Coder",
 					MaxTokens: 4096,
 				},
 			},

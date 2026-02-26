@@ -46,6 +46,15 @@ func (s *Server) registerRoutes() {
 
 	api := s.app.Group("/api/v1")
 
+	// List sessions
+	api.Get("/sessions", func(c *fiber.Ctx) error {
+		sessions, err := s.orchestrator.ListSessions(c.Context())
+		if err != nil {
+			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(sessions)
+	})
+
 	// Create a new session
 	api.Post("/sessions", func(c *fiber.Ctx) error {
 		var body struct {
@@ -82,6 +91,18 @@ func (s *Server) registerRoutes() {
 		return c.JSON(fiber.Map{"status": "received"})
 	})
 
+	// Continue an existing session (alias for /messages)
+	api.Post("/sessions/:id/continue", func(c *fiber.Ctx) error {
+		var body struct {
+			Content string `json:"content"`
+		}
+		if err := c.BodyParser(&body); err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": "invalid body"})
+		}
+		s.bus.PublishInbound(c.Params("id"), body.Content, nil)
+		return c.JSON(fiber.Map{"status": "continued"})
+	})
+
 	// Get tasks for a session
 	api.Get("/sessions/:id/tasks", func(c *fiber.Ctx) error {
 		tasks, err := s.orchestrator.GetTasks(c.Context(), c.Params("id"))
@@ -89,6 +110,33 @@ func (s *Server) registerRoutes() {
 			return c.Status(404).JSON(fiber.Map{"error": err.Error()})
 		}
 		return c.JSON(tasks)
+	})
+
+	// Get dependency knowledge graph for a session
+	api.Get("/sessions/:id/dependency-graph", func(c *fiber.Ctx) error {
+		graph, err := s.orchestrator.GetDependencyGraph(c.Context(), c.Params("id"))
+		if err != nil {
+			return c.Status(404).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(graph)
+	})
+
+	// Get calibrated token/cost summary for a session
+	api.Get("/sessions/:id/cost", func(c *fiber.Ctx) error {
+		summary, err := s.orchestrator.GetCostSummary(c.Context(), c.Params("id"))
+		if err != nil {
+			return c.Status(404).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(summary)
+	})
+
+	// Get memory hierarchy tree for a session
+	api.Get("/sessions/:id/memory-tree", func(c *fiber.Ctx) error {
+		tree, err := s.orchestrator.GetMemoryTree(c.Context(), c.Params("id"))
+		if err != nil {
+			return c.Status(404).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(tree)
 	})
 
 	// WebSocket upgrade middleware

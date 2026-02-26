@@ -11,8 +11,10 @@ import (
 )
 
 type ToolRegistry struct {
-	tools map[string]Tool
-	mu    sync.RWMutex
+	tools            map[string]Tool
+	accessController ToolAccessController
+	observer         ToolExecutionObserver
+	mu               sync.RWMutex
 }
 
 func NewToolRegistry() *ToolRegistry {
@@ -34,8 +36,58 @@ func (r *ToolRegistry) Get(name string) (Tool, bool) {
 	return tool, ok
 }
 
+// SetAccessController sets a policy used to authorize tool usage per agent.
+func (r *ToolRegistry) SetAccessController(controller ToolAccessController) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.accessController = controller
+}
+
+// SetObserver sets a lifecycle observer for tool execution.
+func (r *ToolRegistry) SetObserver(observer ToolExecutionObserver) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.observer = observer
+}
+
 func (r *ToolRegistry) Execute(ctx context.Context, name string, args map[string]any) *types.ToolResult {
 	return r.ExecuteWithContext(ctx, name, args, "", "", nil)
+}
+
+// ExecuteForAgent applies access policy and emits observer hooks around execution.
+func (r *ToolRegistry) ExecuteForAgent(
+	ctx context.Context,
+	agentName, name string,
+	args map[string]any,
+	channel, chatID string,
+	asyncCallback AsyncCallback,
+) *types.ToolResult {
+	r.mu.RLock()
+	controller := r.accessController
+	observer := r.observer
+	r.mu.RUnlock()
+
+	if controller != nil {
+		allowed, reason := controller.AllowTool(agentName, name, args)
+		if !allowed {
+			if reason == "" {
+				reason = "blocked by tool policy"
+			}
+			return ErrorResult(fmt.Sprintf("tool %q denied for agent %q: %s", name, agentName, reason))
+		}
+	}
+
+	if observer != nil {
+		observer.BeforeToolExecution(ctx, agentName, name, args)
+	}
+
+	result := r.ExecuteWithContext(ctx, name, args, channel, chatID, asyncCallback)
+
+	if observer != nil {
+		observer.AfterToolExecution(ctx, agentName, name, args, result)
+	}
+
+	return result
 }
 
 // ExecuteWithContext executes a tool with channel/chatID context and optional async callback.
@@ -157,6 +209,37 @@ func (r *ToolRegistry) ToProviderDefs() []types.ToolDefinition {
 
 	defs := make([]types.ToolDefinition, 0, len(r.tools))
 	for _, tool := range r.tools {
+		defs = append(defs, types.ToolDefinition{
+			Type: "function",
+			Function: types.FunctionDefinition{
+				Name:        tool.Name(),
+				Description: tool.Description(),
+				Parameters:  tool.Parameters(),
+			},
+		})
+	}
+	return defs
+}
+
+// ToProviderDefsForAgent returns tool definitions filtered by access policy for one agent.
+func (r *ToolRegistry) ToProviderDefsForAgent(agentName string) []types.ToolDefinition {
+	r.mu.RLock()
+	controller := r.accessController
+	r.mu.RUnlock()
+
+	if controller == nil {
+		return r.ToProviderDefs()
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	defs := make([]types.ToolDefinition, 0, len(r.tools))
+	for _, tool := range r.tools {
+		allowed, _ := controller.AllowTool(agentName, tool.Name(), nil)
+		if !allowed {
+			continue
+		}
 		defs = append(defs, types.ToolDefinition{
 			Type: "function",
 			Function: types.FunctionDefinition{

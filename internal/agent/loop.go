@@ -19,6 +19,7 @@ type ExecutionResult struct {
 
 // AgentLoop implements the ReAct (Reason + Act) pattern.
 type AgentLoop struct {
+	agentName           string
 	provider            ChatProvider
 	tools               *tools.ToolRegistry
 	maxIterations       int
@@ -28,14 +29,15 @@ type AgentLoop struct {
 }
 
 // NewAgentLoop creates a new loop with the given chat provider and tool registry.
-func NewAgentLoop(provider ChatProvider, registry *tools.ToolRegistry) *AgentLoop {
+func NewAgentLoop(agentName string, provider ChatProvider, registry *tools.ToolRegistry) *AgentLoop {
 	return &AgentLoop{
+		agentName:           agentName,
 		provider:            provider,
 		tools:               registry,
 		maxIterations:       20,
 		temperature:         0.7,
 		summarizationPrompt: "Summarize the previous actions taken, working directory, what was changed, and the user opinions on the work in that department.",
-		tokenThreshold:      4000,
+		tokenThreshold:      4096,
 	}
 }
 
@@ -49,7 +51,7 @@ func (a *AgentLoop) Execute(
 	msgs = append(msgs, history...)
 	msgs = append(msgs, types.Message{Role: "user", Content: userMessage})
 
-	toolDefs := a.tools.ToProviderDefs()
+	toolDefs := a.tools.ToProviderDefsForAgent(a.agentName)
 	var finalContent string
 
 	for i := 1; i <= a.maxIterations; i++ {
@@ -81,16 +83,15 @@ func (a *AgentLoop) Execute(
 		// Execute every tool call
 		for _, tc := range resp.ToolCalls {
 			log.Printf("[AgentLoop] tool call: %s", tc.Name)
-			t, ok := a.tools.Get(tc.Name)
-			if !ok {
+			result := a.tools.ExecuteForAgent(ctx, a.agentName, tc.Name, tc.Arguments, "", "", nil)
+			if result.IsError {
 				msgs = append(msgs, types.Message{
 					Role:       "tool",
-					Content:    fmt.Sprintf("tool '%s' not found", tc.Name),
+					Content:    result.ForLLM,
 					ToolCallID: tc.ID,
 				})
 				continue
 			}
-			result := t.Execute(ctx, tc.Arguments)
 			msgs = append(msgs, types.Message{
 				Role:       "tool",
 				Content:    result.ForLLM,

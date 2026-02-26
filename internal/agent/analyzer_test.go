@@ -23,7 +23,7 @@ func TestAnalyzer_BuildSystemPrompt(t *testing.T) {
 	if !strings.Contains(prompt, "test-session") {
 		t.Error("system prompt should contain the session ID")
 	}
-	if !strings.Contains(prompt, "web application analyser") {
+	if !strings.Contains(prompt, "Application Analyzer") {
 		t.Error("system prompt should contain role description")
 	}
 	if !strings.Contains(prompt, "components") {
@@ -31,6 +31,15 @@ func TestAnalyzer_BuildSystemPrompt(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "apiEndpoints") {
 		t.Error("system prompt should describe expected JSON schema")
+	}
+	if !strings.Contains(prompt, "Communication Style") {
+		t.Error("system prompt should include communication style guidance")
+	}
+	if !strings.Contains(prompt, "Available Tools") {
+		t.Error("system prompt should include tool reference")
+	}
+	if !strings.Contains(prompt, "analyzer-output.md") {
+		t.Error("system prompt should reference analyzer-output.md")
 	}
 }
 

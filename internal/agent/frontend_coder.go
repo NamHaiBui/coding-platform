@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/nambui/coding-platform/internal/agent/prompts"
 	"github.com/nambui/coding-platform/internal/tools"
 	"github.com/nambui/coding-platform/internal/types"
 )
@@ -25,23 +26,17 @@ func NewFrontendCoder(provider ChatProvider, registry *tools.ToolRegistry, opts 
 
 // BuildSystemPrompt generates the system prompt for the given context.
 func (f *FrontendCoder) BuildSystemPrompt(fctx *FrontendCoderContext) string {
-	return fmt.Sprintf(`You are an expert Next.js 14 + TypeScript developer.
-Session workspace root: "%s/".
-Steps:
-1. Read %s/.agents/analyzer-output.md to understand the application.
-2. Scaffold a Next.js App Router project under %s/frontend/:
-   - app/  (pages & layouts)
-   - components/  (React components, TailwindCSS)
-   - lib/  (API client, types, utils)
-3. Write every file using write_file with paths prefixed by "%s/".
-4. When done, call update_md filename="frontend-status.md" with a summary.`,
-		fctx.SessionID, fctx.SessionID, fctx.SessionID, fctx.SessionID)
+	return prompts.BuildFrontendCoderPrompt(fctx.SessionID) + f.SkillsContext(
+		"coding_pattern/coding_standarads",
+		"front_end_pattern/front_end_pattern",
+		"front_end_pattern/api_design_pattern",
+	)
 }
 
 // Generate runs the frontend code generation.
 func (f *FrontendCoder) Generate(ctx context.Context, fctx *FrontendCoderContext) (*types.UsageInfo, error) {
 	sys := f.BuildSystemPrompt(fctx)
-	res, err := f.Run(ctx, fctx.SessionID, sys, "Generate the Next.js frontend.", nil)
+	res, err := f.Run(ctx, fctx.SessionID, sys, "Generate the Next.js frontend. Build it, fix any bugs, and commit each file.", nil)
 	if err != nil {
 		return nil, fmt.Errorf("frontend_coder: %w", err)
 	}

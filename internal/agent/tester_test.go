@@ -23,14 +23,20 @@ func TestTester_BuildSystemPrompt(t *testing.T) {
 	if !strings.Contains(prompt, "test-session") {
 		t.Error("system prompt should contain the session ID")
 	}
-	if !strings.Contains(prompt, "QA engineer") {
-		t.Error("system prompt should mention QA engineer role")
+	if !strings.Contains(prompt, "QA Tester") {
+		t.Error("system prompt should mention QA Tester role")
 	}
 	if !strings.Contains(prompt, "package.json") {
 		t.Error("system prompt should reference package.json check")
 	}
 	if !strings.Contains(prompt, "tester-report.md") {
 		t.Error("system prompt should mention tester report output")
+	}
+	if !strings.Contains(prompt, "Communication Style") {
+		t.Error("system prompt should include layman communication style")
+	}
+	if !strings.Contains(prompt, "Available Tools") {
+		t.Error("system prompt should include tool reference")
 	}
 }
 

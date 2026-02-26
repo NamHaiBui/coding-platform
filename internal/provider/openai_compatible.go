@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 )
 
 // OpenAICompatibleProvider implements LLMProvider for OpenAI-compatible endpoints
-// Supports: OpenAI, Azure OpenAI, Ollama, vLLM, LocalAI, etc.
+
 type OpenAICompatibleProvider struct {
 	endpoint   string
 	apiKey     string
@@ -60,9 +61,9 @@ func (p *OpenAICompatibleProvider) Chat(ctx context.Context, messages []types.Me
 	for k, v := range options {
 		reqBody[k] = v
 	}
-
 	// Marshal request
 	jsonData, err := json.Marshal(reqBody)
+	log.Printf(string(jsonData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
@@ -72,10 +73,10 @@ func (p *OpenAICompatibleProvider) Chat(ctx context.Context, messages []types.Me
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-
 	req.Header.Set("Content-Type", "application/json")
+	// TODO: Update for security reasons
 	if p.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+		req.Header.Set("Authorization", "Bearer " + p.apiKey)
 	}
 
 	// Send request

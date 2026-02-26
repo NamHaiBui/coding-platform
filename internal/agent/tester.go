@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nambui/coding-platform/internal/agent/prompts"
 	"github.com/nambui/coding-platform/internal/tools"
 	"github.com/nambui/coding-platform/internal/types"
 )
@@ -33,25 +34,9 @@ func NewTester(provider ChatProvider, registry *tools.ToolRegistry, opts ...Agen
 
 // BuildSystemPrompt generates the system prompt for the given context.
 func (t *Tester) BuildSystemPrompt(tctx *TesterContext) string {
-	return fmt.Sprintf(`You are a QA engineer validating a generated app in session workspace "%s/".
-Backend generation is intentionally disabled. Mocked/stubbed backend interactions are allowed.
-
-Use the exec tool for deterministic checks:
-1. Verify frontend project exists: test -f %s/frontend/package.json
-2. Run quality checks in frontend only:
-	- cd %s/frontend && npm install --silent
-	- cd %s/frontend && npm run lint --if-present
-	- cd %s/frontend && npm run build --if-present
-3. If a test script exists, run it:
-	- cd %s/frontend && npm test --if-present
-4. Call update_md filename="tester-report.md" with:
-	- commands run,
-	- outputs,
-	- whether backend calls were stubbed/mocked,
-	- final line exactly: "Tests passed" or "Tests failed: N".
-
-If any command fails, mark failure with the exact failing command.`,
-		tctx.SessionID, tctx.SessionID, tctx.SessionID, tctx.SessionID, tctx.SessionID, tctx.SessionID)
+	return prompts.BuildTesterPrompt(tctx.SessionID) + t.SkillsContext(
+		"coding_pattern/development_workflow",
+	)
 }
 
 // Test runs the test suite on the generated application.

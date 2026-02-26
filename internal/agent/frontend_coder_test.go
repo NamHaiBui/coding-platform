@@ -35,6 +35,15 @@ func TestFrontendCoder_BuildSystemPrompt(t *testing.T) {
 	if !strings.Contains(prompt, "frontend-status.md") {
 		t.Error("system prompt should reference status output file")
 	}
+	if !strings.Contains(prompt, "Git Commit Policy") {
+		t.Error("system prompt should include git commit policy")
+	}
+	if !strings.Contains(prompt, "Build") {
+		t.Error("system prompt should include build-fix workflow")
+	}
+	if !strings.Contains(prompt, "Communication Style") {
+		t.Error("system prompt should include layman communication style")
+	}
 }
 
 func TestFrontendCoder_Generate_Success(t *testing.T) {

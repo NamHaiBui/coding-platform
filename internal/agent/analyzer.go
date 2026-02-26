@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/nambui/coding-platform/internal/agent/prompts"
 	"github.com/nambui/coding-platform/internal/tools"
 	"github.com/nambui/coding-platform/internal/types"
 )
@@ -48,23 +49,9 @@ func NewAnalyzer(provider ChatProvider, registry *tools.ToolRegistry, opts ...Ag
 
 // BuildSystemPrompt generates the system prompt for the given context.
 func (a *Analyzer) BuildSystemPrompt(actx *AnalyzerContext) string {
-	return fmt.Sprintf(`You are an expert web application analyser. The active session workspace root is "%s/".
-Given an HTML file you must:
-1. Identify every UI component, page, and interactive element.
-2. Derive the data model (entities & relationships).
-3. List the REST API endpoints required.
-4. Output a JSON block with this exact schema:
-
-{
-  "components": [],
-  "pages": [],
-  "dataModel": { "entities": [] },
-  "apiEndpoints": [{"method":"GET","path":"/","description":""}],
-  "technicalRequirements": { "frontend": [], "backend": [] },
-  "estimatedComplexity": "low|medium|high"
-}
-
-Then call update_md with filename="analyzer-output.md" and the full JSON as content.`, actx.SessionID)
+	return prompts.BuildAnalyzerPrompt(actx.SessionID) + a.SkillsContext(
+		"coding_pattern/coding_patterns",
+	)
 }
 
 // Analyze runs the analyzer on the given HTML content.

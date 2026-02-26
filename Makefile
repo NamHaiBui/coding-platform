@@ -19,7 +19,7 @@ build-server:
 
 build-icli:
 	@mkdir -p $(BIN_DIR)
-	go build -o $(ICLI_BIN) ./cmd/uistudiocli
+	go build -o $(ICLI_BIN) ./cmd/cli
 
 # ── Run ───────────────────────────────────────────────────────
 run-server: build-server
