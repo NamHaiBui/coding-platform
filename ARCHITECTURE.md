@@ -1,6 +1,6 @@
 # Architecture Document — Coding Platform
 
-> **Last updated:** 2026-02-17  
+> **Last updated:** 2026-03-03  
 > **Go version:** 1.22 · **Next.js version:** 15 (App Router)
 
 ---
@@ -12,10 +12,9 @@ Given an HTML mock-up, it automatically:
 
 1. Analyses the UI to derive components, pages, and an API surface.
 2. Generates a production-grade **Next.js + TypeScript** frontend.
-3. Derives an **OpenAPI contract** from the frontend's data needs.
-4. Generates a **Go + Fiber** BFF backend that implements the contract.
-5. Spins up an isolated **Docker sandbox**, runs **Playwright e2e tests**, and if any tests fail it feeds the failures into a Reviewer agent that produces targeted patches—then loops (up to 5 times).
-6. Surfaces everything in real-time through a **WebSocket + Kanban** dashboard.
+3. Verifies the build via an orchestrator-driven **build verification gate** — the frontend coder iterates until the site compiles and runs.
+4. Spins up an isolated **Docker sandbox**, runs **Playwright e2e tests**, and if any tests fail it feeds the failures into a Reviewer agent that produces targeted patches—then loops (up to 5 times).
+5. Surfaces everything in real-time through a **WebSocket + Kanban** dashboard.
 
 ---
 
@@ -62,17 +61,22 @@ Given an HTML mock-up, it automatically:
 │   ┌──────────────────┐  ┌────────────────┐               │      │
 │   │  Provider Router │  │ Tool Registry  │               │      │
 │   │  (LLM routing)   │  │ read/write/    │               │      │
-│   │  OpenAI-compat.  │  │ exec/git/md    │               │      │
-│   └──────────────────┘  └────────────────┘               │      │
+│   │  OpenAI-compat.  │  │ exec/edit/     │               │      │
+│   └──────────────────┘  │ dep_graph/mgr  │               │      │
+│                          └────────────────┘               │      │
+│   ┌──────────────────┐                                    │      │
+│   │  OpenTelemetry   │  Traces: agents, LLM calls,       │      │
+│   │  Tracing Layer   │  tools, orchestrator phases        │      │
+│   └──────────────────┘                                    │      │
 │                                                           │      │
 │   ┌───────────────────────────────────────────────────────┘      │
 │   │  Workspace Manager   ($BASE/$SESSION_ID/)                   │
-│   │  .agents/  contracts/  frontend/  backend/  sandbox/        │
+│   │  .agents/  contracts/  frontend/  sandbox/        │
 │   └─────────────────────────────────────────────────────────────┘
 │                                                                 │
 │   ┌──────────────────────────────────────────────────────────┐  │
 │   │  Docker Sandbox  (sandbox/docker-compose.yml)            │  │
-│   │  frontend :3000  ←→  backend :8080                       │  │
+│   │  frontend :3000                                            │  │
 │   └──────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -83,18 +87,20 @@ Given an HTML mock-up, it automatically:
 
 | Path | Responsibility |
 |---|---|
-| `cmd/server/` | Binary entry-point. Wires config → bus → workspace → orchestrator → HTTP server. |
-| `internal/config/` | JSON config loading (`Config`, `LLMConfig`, `SandboxConfig`). Falls back to `~/.coding-platform/config.json`. |
+| `cmd/server/` | HTTP server entry-point. Wires config → bus → workspace → orchestrator → HTTP server; initialises tracing. |
+| `cmd/cli/` | Interactive CLI entry-point. Same agent pipeline without the HTTP layer; also initialises tracing. |
+| `internal/config/` | JSON config loading (`Config`, `LLMConfig`, `SandboxConfig`, `TracingConfig`). Falls back to `~/.coding-platform/config.json`. |
 | `internal/bus/` | In-process pub/sub (`MessageBus`). Four channels: `inbound`, `outbound`, `agent`, `kanban`. |
-| `internal/types/` | Shared data contracts: `Message`, `ToolCall`, `LLMProvider`, `ToolResult`, `Task`, `Session`, `UsageInfo`. |
-| `internal/provider/` | LLM abstraction layer. `Router` maps named providers to `LLMProvider` implementations. `OpenAICompatibleProvider` handles OpenAI / Azure / Ollama / vLLM / LocalAI via a single HTTP client. |
-| `internal/tools/` | Agent tool implementations registered in `Registry`. See §6. |
+| `internal/types/` | Shared data contracts: `Message`, `ToolCall`, `LLMProvider`, `ToolResult`, `Task`, `Session`, `UsageInfo`, `DependencyGraph`, `MemoryNode`. |
+| `internal/provider/` | LLM abstraction layer. `Router` maps named providers to `LLMProvider` implementations. `OpenAICompatibleProvider` handles OpenAI / Azure / Ollama / vLLM / LocalAI via a single HTTP client. Instrumented with tracing spans. |
+| `internal/tools/` | Agent tool implementations registered in `ToolRegistry`. See §7. |
 | `internal/workspace/` | File-system manager for session workspaces. Creates directory skeleton and `.agents/*.md` coordination files. |
-| `internal/agent/` | Five specialist agents + shared `AgentLoop`. |
+| `internal/agents/` | Four specialist agents, shared `AgentLoop`, built-in planning, and `SubAgent`. See §6. |
 | `internal/orchestrator/` | Session state machine. Drives agents in sequence; manages the test→review feedback loop. |
 | `internal/server/` | Fiber HTTP server, route registration, WebSocket fan-out. |
+| `internal/tracing/` | OpenTelemetry-based distributed tracing. Instruments agent loops, LLM calls, tool executions, orchestrator phases, and planner/subagent operations. |
 | `sandbox/` | `docker-compose.yml` template used by the Tester agent. |
-| `ui/` | Next.js 15 App Router dashboard (currently uses mock data). |
+| `workspace_skills/` | Skill files (ground identity/soul, coding patterns, front-end patterns, git workflow) that agents can load into their system prompts. |
 
 ---
 
@@ -156,9 +162,9 @@ Client                 HTTP Server           MessageBus         Orchestrator
           │ loop (max 5)
           │
           │  ┌─────────────────────────────────────────────────┐
-          │  │  frontend_coder → backend_coder → tester →      │
-          │  │  reviewer → if (passed && ready) → done         │
-          │  │             else → next iteration               │
+          │  │  frontend_coder → verify_build (retry ×2) →    │
+          │  │  tester → reviewer → if (passed && ready)    │
+          │  │  → done   else → next iteration              │
           │  └─────────────────────────────────────────────────┘
           │
           ├── all tests pass ──────────────►  ┌──────┐
@@ -171,11 +177,20 @@ Client                 HTTP Server           MessageBus         Orchestrator
 
 ---
 
-## 6. Agent Catalogue
+## 6. Agent Architecture
 
-### 6.1 AgentLoop (shared)
+### 6.1 BaseAgent (shared foundation)
 
-All agents share a single **ReAct** (Reason + Act) loop in `internal/agent/loop.go`.
+`BaseAgent` (`internal/agents/base_interface.go`) is embedded by every concrete agent.
+
+- **Functional options**: `WithMaxIterations`, `WithTemperature`, `WithSkillsDir`, `WithPlannerEnabled`, …
+- **`Run()`**: passes the system prompt, user message, and history to the shared `AgentLoop`.
+- **Planning**: when `PlannerEnabled`, agents decompose objectives into subtasks via `CreatePlan()` and spawn `SubAgent` instances to execute them.
+- Context budget is set by the orchestrator via `SetContextTokenLimit()` and enforced by the agent loop's summarisation threshold.
+
+### 6.2 AgentLoop (ReAct)
+
+All agents share a single **ReAct** (Reason + Act) loop in `internal/agents/agent_loop.go`.
 
 ```
 iteration N
@@ -189,8 +204,17 @@ iteration N
 
 - Maximum **20 iterations** per call (configurable at construction).
 - Token usage is accumulated across all iterations and returned in `ExecutionResult`.
+- Each LLM call and tool execution emits an OpenTelemetry span.
 
-### 6.2 Analyzer
+### 6.3 Planning & SubAgent
+
+Agents with `PlannerEnabled` can decompose an objective into subtasks via `CreatePlan()` (defined on `BaseAgent`) and execute them by spawning lightweight `SubAgent` instances.
+
+- **SubAgent** inherits the parent's provider and registry but runs its own loop.
+- A **file-level scope policy** is appended to every subagent system prompt:
+  > *"Manager policy: operate strictly at code-file level. Do not expand beyond file-level changes."*
+
+### 6.4 Analyzer
 
 | | |
 |---|---|
@@ -198,7 +222,7 @@ iteration N
 | **Output** | `AnalysisResult` (components, pages, data model, API endpoints, complexity) |
 | **Side-effect** | Writes `.agents/analyzer-output.md` via `update_md` tool |
 
-### 6.3 FrontendCoder
+### 6.5 FrontendCoder
 
 | | |
 |---|---|
@@ -206,17 +230,9 @@ iteration N
 | **Output** | Files written under `frontend/` |
 | **Stack** | Next.js 14 App Router · TypeScript · TailwindCSS |
 | **Side-effect** | Writes `.agents/frontend-status.md` |
+| **Planning** | When planner enabled, decomposes frontend work into file-level subtasks and spawns subagents |
 
-### 6.4 BackendCoder
-
-| | |
-|---|---|
-| **Input** | Session ID (reads `contracts/api.json`) |
-| **Output** | Files written under `backend/` |
-| **Stack** | Go · Fiber · Dockerfile |
-| **Side-effect** | Writes `.agents/backend-status.md` |
-
-### 6.5 Tester
+### 6.6 Tester
 
 | | |
 |---|---|
@@ -224,32 +240,66 @@ iteration N
 | **Actions** | `docker-compose up --build` → health-check → `playwright test` → `docker-compose down` |
 | **Output** | `TestResult{Passed bool, RawOutput string}` |
 | **Side-effect** | Writes `.agents/tester-report.md` |
+| **Planning** | When planner enabled, decomposes test strategy into subtasks |
 
-### 6.6 Reviewer
+### 6.7 Reviewer
 
-| | |p
+| | |
 |---|---|
 | **Input** | Session ID (reads `tester-report.md`) |
 | **Output** | `ReviewResult{ReadyForProduction bool, RawOutput string}` |
 | **Logic** | Classifies failures as Critical / Major / Minor; produces file-level fix instructions |
 | **Side-effect** | Writes `.agents/reviewer-feedback.md` |
+| **Planning** | When planner enabled, decomposes review into targeted subtasks |
 
 ---
 
 ## 7. Tool Registry
 
-Tools are registered once in the `Orchestrator` constructor and shared across all agents.
+Tools are registered once in the `Orchestrator` constructor (or in `cmd/cli/main.go`) and shared across all agents.  
+Tool definitions are serialised to OpenAI function-calling format and sent with every LLM request.
+
+The registry supports `ToolAccessController` (allow/deny per agent) and `ToolExecutionObserver` (lifecycle hooks).
+
+### Core tools
+
+| Tool name | Go type | File | Description |
+|---|---|---|---|
+| `read_file` | `ReadFileTool` | `fileops.go` | Read any file inside the workspace root |
+| `write_file` | `WriteFileTool` | `fileops.go` | Write / overwrite a file (creates parent dirs) |
+| `list_dir` | `ListDirTool` | `fileops.go` | List a directory |
+| `edit_file` | `EditFileTool` | `edit.go` | Search-and-replace edit on a file |
+| `grep` | `GrepTool` | `filesystem.go` | Recursive text search in the workspace |
+| `exec` | `ExecTool` | `shell.go` | Run a shell command with a configurable deny-pattern blocklist |
+| `update_md` | `UpdateMDTool` | `mdtools.go` | Write/append a named Markdown coordination file |
+| `dependency_graph` | `DependencyGraphTool` | `dependency_graph.go` | Build a workspace dependency knowledge graph (Go/JS/TS imports) |
+
+### Utility tools (`manager_tools.go`)
 
 | Tool name | Go type | Description |
 |---|---|---|
-| `read_file` | `ReadFileTool` | Read any file inside the workspace root |
-| `write_file` | `WriteFileTool` | Write / overwrite a file (creates parent dirs) |
-| `list_dir` | `ListDirTool` | List a directory |
-| `exec` | `ExecTool` | Run a shell command in the workspace (blocklist: `rm -rf /`, `mkfs`, `shutdown`, `reboot`) |
-| `git` | `GitTool` | `init` · `add` · `commit` · `status` · `worktree_add` |
-| `update_md` | `UpdateMDTool` | Write/append a named Markdown coordination file (bridges to `workspace.Manager`) |
+| `error_stack` | `ErrorStackTool` | Parse raw error/stack-trace text into structured frames (file, line, column, message) |
 
-Tool definitions are serialised to OpenAI function-calling format and sent with every LLM request.
+### Frontend tools (`frontend_tools.go`)
+
+| Tool name | Go type | Description |
+|---|---|---|
+| `frontend_scaffold` | `FrontendScaffoldTool` | Scaffold a new Next.js frontend project |
+| `frontend_install` | `FrontendInstallTool` | Run `npm install` in the frontend directory |
+| `frontend_lint` | `FrontendLintTool` | Lint frontend code |
+| `frontend_build` | `FrontendBuildTool` | Build the frontend (`next build`) |
+| `frontend_test` | `FrontendTestTool` | Run frontend tests |
+| `frontend_dev_check` | `FrontendDevCheckTool` | Quick dev check (lint + type-check) |
+| `frontend_check_all` | `FrontendCheckAllTool` | Full pre-commit check (lint + type-check + build + test) |
+
+### Test tools (`test_tools.go`)
+
+| Tool name | Go type | Description |
+|---|---|---|
+| `test_scaffold` | `TestScaffoldTool` | Scaffold Playwright test infrastructure |
+| `test_run` | `TestRunTool` | Run Playwright tests |
+| `test_coverage` | `TestCoverageTool` | Collect and report test coverage |
+| `test_check_all` | `TestCheckAllTool` | Full test suite run with coverage |
 
 ---
 
@@ -267,6 +317,37 @@ Orchestrator
 ```
 
 `OpenAICompatibleProvider` implements `types.LLMProvider` via a single `POST /chat/completions` call. Provider type (`openai`, `anthropic`, `azure`, `ollama`, `vllm`) selects the endpoint; all share the same wire format. HTTP timeout is **5 minutes** to accommodate long model responses.
+
+Every `Router.ChatCompletion` call is wrapped in an OpenTelemetry span that records the provider name, model, token counts, tool-call count, and any error.
+
+---
+
+## 8.5. Distributed Tracing
+
+`internal/tracing/` provides OpenTelemetry-based instrumentation. Tracing is initialised in both `cmd/server/main.go` and `cmd/cli/main.go`.
+
+| Span helper | Instrumented area |
+|---|---|
+| `StartAgentSpan` / `EndAgentSpan` | Agent loop iterations |
+| `StartLLMSpan` / `EndLLMSpan` | Provider `ChatCompletion` calls |
+| `StartToolSpan` / `EndToolSpan` | Individual tool executions |
+| `StartOrchestratorSpan` | Workflow phases (analyze, execute, test, review) |
+| `StartPlanSpan` / `StartPlanExecutionSpan` | Planner decomposition and plan execution |
+| `StartSubAgentSpan` | SubAgent execution |
+
+Configuration via `config.json`:
+
+```json
+"tracing": {
+  "enabled": true,
+  "exporter": "otlp",
+  "otlp_endpoint": "localhost:4318",
+  "service_name": "coding-platform",
+  "sample_rate": 1.0
+}
+```
+
+Supported exporters: `otlp` (OTLP/HTTP), `stdout` (console), or disabled when `enabled: false`.
 
 ---
 
@@ -295,13 +376,11 @@ $SESSION_ID/
 │   ├── orchestrator.md        # Append-only phase log
 │   ├── analyzer-output.md     # JSON analysis + prose
 │   ├── frontend-status.md     # Frontend generation summary
-│   ├── backend-status.md      # Backend generation summary
 │   ├── tester-report.md       # Playwright output
 │   └── reviewer-feedback.md   # Structured fix instructions
 ├── contracts/
 │   └── api.json               # OpenAPI spec (generated by FrontendCoder)
 ├── frontend/                  # Generated Next.js app
-├── backend/                   # Generated Go app
 ├── sandbox/                   # docker-compose runtime copy
 └── archive/                   # Timestamped report snapshots
 ```
@@ -332,7 +411,7 @@ The dashboard is a **single-page app** using the Next.js 15 App Router. All comp
 | `SessionHeader` | Session ID, phase badge, loop counter |
 | `ChatPanel` | Conversational interface to send messages and see `outbound` events |
 | `AgentGrid` | Card per agent with status, iteration count, token usage, last message |
-| `KanbanBoard` | Tasks across columns: Backlog → Frontend → Contract → Backend → Testing → Review → Done |
+| `KanbanBoard` | Tasks across columns: Backlog → Frontend → Testing → Review → Done |
 | `ActivityLog` | Timestamped, colour-coded event feed |
 | `TokenUsagePanel` | Cumulative token + cost breakdown per agent |
 
@@ -366,6 +445,14 @@ The dashboard is a **single-page app** using the Next.js 15 App Router. All comp
   "sandbox": {
     "docker_compose_path": "sandbox/docker-compose.yml",
     "network_name": "coding-platform-sandbox"
+  },
+  "tracing": {
+    "enabled": true,
+    "exporter": "otlp",
+    "otlp_endpoint": "localhost:4318",
+    "otlp_insecure": true,
+    "service_name": "coding-platform",
+    "sample_rate": 1.0
   }
 }
 ```
@@ -384,6 +471,9 @@ Config is loaded from `$CONFIG_PATH` env var, or `~/.coding-platform/config.json
 | **ReAct loop (max 20 iters)** | Balances task completion depth against runaway token cost. |
 | **Docker sandbox per session** | True isolation; prevents generated code from escaping the workspace. |
 | **5-loop max before HitL escalation** | Caps unbounded LLM spend; involves the human when automation cannot converge. |
+| **Agents as managers** | Removed. Agents are lean — they delegate to the ReAct loop. When a planner is enabled, agents decompose objectives and spawn subagents. Session state, memory, and dependency graphs are managed by the orchestrator. |
+| **File-level scope policy** | Subagents are restricted to code-file-level modifications, preventing unbounded scope creep. The parent agent controls context flow. |
+| **OpenTelemetry tracing** | Provides end-to-end observability across agents, LLM calls, tool executions, and workflow phases without coupling to a specific backend. |
 
 ---
 
@@ -396,6 +486,9 @@ Config is loaded from `$CONFIG_PATH` env var, or `~/.coding-platform/config.json
 | `github.com/gofiber/fiber/v2` | HTTP framework |
 | `github.com/gofiber/websocket/v2` | WebSocket upgrade middleware |
 | `github.com/google/uuid` | Session ID generation |
+| `go.opentelemetry.io/otel` | Distributed tracing (API + SDK) |
+| `go.opentelemetry.io/otel/exporters/otlp/otlptrace` | OTLP trace exporter |
+| `go.opentelemetry.io/otel/exporters/stdout/stdouttrace` | Console trace exporter (dev) |
 
 ### TypeScript / Node (UI)
 
@@ -415,8 +508,9 @@ Config is loaded from `$CONFIG_PATH` env var, or `~/.coding-platform/config.json
 | WebSocket integration in UI | ❌ Not yet | UI currently renders mock data |
 | Session persistence | ❌ Not yet | Sessions lost on restart; needs DB (SQLite / Postgres) |
 | API contract generation | ❌ Not yet | FrontendCoder writes `contracts/api.json`; no dedicated ContractCoder agent |
-| Git operations in workflow | ⚠️ Partial | `GitTool` exists; not called by orchestrator |
+| Git operations in workflow | ❌ Not yet | No `GitTool` is currently registered; could be added to the registry |
 | Docker sandbox controller | ⚠️ Partial | Tester shells out to `docker-compose`; no lifecycle manager |
-| Template knowledge base (`kb/`) | ❌ Not yet | Planned as seed files for agents |
+| Workspace skill auto-loading | ⚠️ Partial | `workspace_skills/` directory exists; agents load skills via `WithSkillsDir` but not all agents opt in |
 | Multi-tenant auth | ❌ Not yet | No auth layer; single-user assumed |
 | Provider streaming | ❌ Not yet | Full response buffered; streaming would reduce TTFT |
+| Tool access control | ⚠️ Partial | Per-agent deny policies are supported by `ToolAccessController` but not fully configured for all tool/agent combinations |

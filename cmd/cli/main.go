@@ -25,6 +25,7 @@ import (
 	"github.com/nambui/coding-platform/internal/provider"
 	"github.com/nambui/coding-platform/internal/server"
 	"github.com/nambui/coding-platform/internal/tools"
+	"github.com/nambui/coding-platform/internal/tracing"
 	"github.com/nambui/coding-platform/internal/types"
 	"github.com/nambui/coding-platform/internal/workspace"
 )
@@ -207,12 +208,6 @@ func buildRoutedSystemPrompt(workDir, route string) string {
 Routing mode: analyzer
 - Focus on requirements analysis, structure discovery, API/data modeling.
 - Prefer read-only actions unless explicitly asked to modify files.`
-	case "backend_coder":
-		return base + `
-
-Routing mode requested: backend_coder (disabled)
-- Backend coder is disabled in this build.
-- Fall back to general guidance and mocked/stubbed backend recommendations.`
 	case "frontend_coder":
 		return base + `
 
@@ -243,8 +238,6 @@ func detectRouteFromInput(input string) string {
 		return "analyzer"
 	case strings.Contains(v, "frontend") || strings.Contains(v, "front-end") || strings.Contains(v, "ui") || strings.Contains(v, "ux") || strings.Contains(v, "react") || strings.Contains(v, "next"):
 		return "frontend_coder"
-	case strings.Contains(v, "backend") || strings.Contains(v, "api") || strings.Contains(v, "fiber") || strings.Contains(v, "server"):
-		return "backend_coder"
 	case strings.Contains(v, "test") || strings.Contains(v, "qa") || strings.Contains(v, "verify") || strings.Contains(v, "lint"):
 		return "tester"
 	case strings.Contains(v, "review") || strings.Contains(v, "audit") || strings.Contains(v, "critique"):
@@ -257,12 +250,9 @@ func detectRouteFromInput(input string) string {
 func normalizeRoute(route string) string {
 	r := strings.ToLower(strings.TrimSpace(route))
 	switch r {
-	case "auto", "general", "analyzer", "frontend_coder", "frontend", "backend_coder", "backend", "tester", "reviewer":
+	case "auto", "general", "analyzer", "frontend_coder", "frontend", "tester", "reviewer":
 		if r == "frontend" {
 			return "frontend_coder"
-		}
-		if r == "backend" {
-			return "backend_coder"
 		}
 		return r
 	default:
@@ -409,6 +399,7 @@ func (r *REPL) rebuildRegistry() {
 	registry.Register(tools.NewListDirTool(r.workDir))
 	registry.Register(tools.NewGrepTool(r.workDir))
 	registry.Register(tools.NewDependencyGraphTool(r.workDir))
+	registry.Register(tools.NewErrorStackTool())
 	registry.Register(tools.NewExecToolWithConfig(r.workDir, false, r.cfg))
 	r.registry = registry
 }
@@ -770,13 +761,9 @@ func (r *REPL) handleCommand(ctx context.Context, input string) bool {
 		if len(parts) < 2 {
 			fmt.Printf("  Active route: %s\n", bold(r.agentRoute))
 			fmt.Printf("  Available: %s\n", dim("auto, general, analyzer, frontend_coder, tester, reviewer"))
-			fmt.Printf("  %s\n", dim("Note: backend_coder is currently disabled."))
 			break
 		}
 		r.agentRoute = normalizeRoute(parts[1])
-		if r.agentRoute == "backend_coder" {
-			fmt.Printf("  %s\n", yellow("backend_coder is disabled in this build; using guidance-only mode."))
-		}
 		fmt.Printf("  Agent route set to: %s\n", bold(r.agentRoute))
 
 	case "/auto-accept":
@@ -1181,7 +1168,7 @@ func formatKanbanMetadata(meta map[string]interface{}) string {
 	return strings.Join(parts, " ")
 }
 
-func runOrchestratorConversation(ctx context.Context, cfg *config.Config, msgBus *bus.MessageBus, orch *orchestrator.Orchestrator, initialSessionID string, traceEnabled bool, htmlSeed string) {
+func runOrchestratorConversation(ctx context.Context, cfg *config.Config, msgBus *bus.MessageBusv2, orch *orchestrator.Orchestrator, initialSessionID string, traceEnabled bool, htmlSeed string) {
 	fmt.Println()
 	fmt.Println(boldCyan("  ╔══════════════════════════════════════════════╗"))
 	fmt.Println(boldCyan("  ║") + bold("      Orchestrator • Conversational Trace      ") + boldCyan("║"))
@@ -1197,62 +1184,86 @@ func runOrchestratorConversation(ctx context.Context, cfg *config.Config, msgBus
 	currentSessionID := strings.TrimSpace(initialSessionID)
 	traceOn := traceEnabled
 
-	outboundCh := msgBus.Subscribe(bus.MessageTypeOutbound)
-	agentCh := msgBus.Subscribe(bus.MessageTypeAgent)
-	kanbanCh := msgBus.Subscribe(bus.MessageTypeKanban)
-	defer msgBus.Unsubscribe(bus.MessageTypeOutbound, outboundCh)
-	defer msgBus.Unsubscribe(bus.MessageTypeAgent, agentCh)
-	defer msgBus.Unsubscribe(bus.MessageTypeKanban, kanbanCh)
+	traceCtx, traceCancel := context.WithCancel(ctx)
+	defer traceCancel()
 
+	// Helper to publish an inbound message via bus v2.
+	publishInbound := func(sessionID, content string) {
+		_ = msgBus.PublishInbound(ctx, bus.InboundMessage{
+			Channel:    "cli",
+			ChatID:     sessionID,
+			Content:    content,
+			SessionKey: sessionID,
+		})
+	}
+
+	// Outbound trace listener
 	go func() {
 		for {
-			select {
-			case <-ctx.Done():
+			msg, ok := msgBus.SubscribeOutbound(traceCtx)
+			if !ok {
 				return
-			case msg := <-outboundCh:
-				mu.RLock()
-				sid := currentSessionID
-				trace := traceOn
-				mu.RUnlock()
-				if !trace {
-					continue
-				}
-				if sid != "" && sid != msg.SessionID {
-					continue
-				}
-				fmt.Printf("\n%s %s %s\n", cyan("[outbound]"), dim(msg.SessionID), msg.Content)
-				fmt.Print(boldGreen("❯ "))
-			case msg := <-agentCh:
-				mu.RLock()
-				sid := currentSessionID
-				trace := traceOn
-				mu.RUnlock()
-				if !trace {
-					continue
-				}
-				if sid != "" && sid != msg.SessionID {
-					continue
-				}
-				meta := ""
-				if len(msg.Metadata) > 0 {
-					meta = " " + dim(formatKanbanMetadata(msg.Metadata))
-				}
-				fmt.Printf("\n%s %s %s %s%s\n", yellow("[agent]"), dim(msg.SessionID), bold(msg.AgentID), msg.Content, meta)
-				fmt.Print(boldGreen("❯ "))
-			case msg := <-kanbanCh:
-				mu.RLock()
-				sid := currentSessionID
-				trace := traceOn
-				mu.RUnlock()
-				if !trace {
-					continue
-				}
-				if sid != "" && sid != msg.SessionID {
-					continue
-				}
-				fmt.Printf("\n%s %s %s\n", magenta("[kanban]"), dim(msg.SessionID), dim(formatKanbanMetadata(msg.Metadata)))
-				fmt.Print(boldGreen("❯ "))
 			}
+			mu.RLock()
+			sid := currentSessionID
+			trace := traceOn
+			mu.RUnlock()
+			if !trace {
+				continue
+			}
+			if sid != "" && sid != msg.ChatID {
+				continue
+			}
+			fmt.Printf("\n%s %s %s\n", cyan("[outbound]"), dim(msg.ChatID), msg.Content)
+			fmt.Print(boldGreen("❯ "))
+		}
+	}()
+
+	// Agent trace listener
+	go func() {
+		for {
+			msg, ok := msgBus.SubscribeAgent(traceCtx)
+			if !ok {
+				return
+			}
+			mu.RLock()
+			sid := currentSessionID
+			trace := traceOn
+			mu.RUnlock()
+			if !trace {
+				continue
+			}
+			if sid != "" && sid != msg.SessionID {
+				continue
+			}
+			meta := ""
+			if len(msg.Metadata) > 0 {
+				meta = " " + dim(formatKanbanMetadata(msg.Metadata))
+			}
+			fmt.Printf("\n%s %s %s %s%s\n", yellow("[agent]"), dim(msg.SessionID), bold(msg.AgentID), msg.Content, meta)
+			fmt.Print(boldGreen("❯ "))
+		}
+	}()
+
+	// Kanban trace listener
+	go func() {
+		for {
+			msg, ok := msgBus.SubscribeKanban(traceCtx)
+			if !ok {
+				return
+			}
+			mu.RLock()
+			sid := currentSessionID
+			trace := traceOn
+			mu.RUnlock()
+			if !trace {
+				continue
+			}
+			if sid != "" && sid != msg.SessionID {
+				continue
+			}
+			fmt.Printf("\n%s %s %s\n", magenta("[kanban]"), dim(msg.SessionID), dim(formatKanbanMetadata(msg.Metadata)))
+			fmt.Print(boldGreen("❯ "))
 		}
 	}()
 
@@ -1269,7 +1280,7 @@ func runOrchestratorConversation(ctx context.Context, cfg *config.Config, msgBus
 				currentSessionID = sid
 				mu.Unlock()
 				fmt.Printf("  %s session=%s\n", green("Created session"), bold(sid))
-				msgBus.PublishInbound(sid, "start", nil)
+				publishInbound(sid, "start")
 			}
 		}
 	}
@@ -1392,7 +1403,7 @@ func runOrchestratorConversation(ctx context.Context, cfg *config.Config, msgBus
 			currentSessionID = sid
 			mu.Unlock()
 			fmt.Printf("  %s session=%s\n", green("Created session"), bold(sid))
-			msgBus.PublishInbound(sid, "start", nil)
+			publishInbound(sid, "start")
 		default:
 			mu.RLock()
 			sid := currentSessionID
@@ -1401,7 +1412,7 @@ func runOrchestratorConversation(ctx context.Context, cfg *config.Config, msgBus
 				fmt.Println(dim("  No active session. Use /new <html-file|raw-html> first."))
 				continue
 			}
-			msgBus.PublishInbound(sid, line, nil)
+			publishInbound(sid, line)
 		}
 	}
 }
@@ -1440,8 +1451,25 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Initialise OpenTelemetry tracing
+	tracingCtx := context.Background()
+	shutdownTracing, err := tracing.Init(tracingCtx, tracing.Config{
+		Enabled:      cfg.Tracing.Enabled,
+		Exporter:     cfg.Tracing.Exporter,
+		OTLPEndpoint: cfg.Tracing.OTLPEndpoint,
+		OTLPInsecure: cfg.Tracing.OTLPInsecure,
+		ServiceName:  cfg.Tracing.ServiceName,
+		SampleRate:   cfg.Tracing.SampleRate,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, red("Error: ")+"Failed to init tracing: %v\n", err)
+		os.Exit(1)
+	}
+	defer shutdownTracing(tracingCtx)
+
 	if *orchestratorFlag {
-		msgBus := bus.NewMessageBus()
+		msgBus := bus.NewMessageBusv2()
+		defer msgBus.Close()
 		wsManager := workspace.NewManager(cfg.Workspace.BasePath)
 		orch := orchestrator.New(cfg, msgBus, wsManager)
 

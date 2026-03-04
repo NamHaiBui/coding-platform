@@ -19,22 +19,6 @@ type ContextualTool interface {
 	SetContext(channel, chatID string)
 }
 
-// AsyncCallback is a function type for async processes to notify completion with results
-// This is called by the async tool
-
-// ctx parameter allows the callback to be canceled if the agent is shutting down. The restult parameter contains the tool's exec result
-//
-//	func (t *MyAsyncTool) Execute(ctx context.Context, args map[string]interface{}) *ToolResult {
-//	    /*Start async work in background*/
-//	    go func() {
-//	        result := doAsyncWork()
-//	        if t.callback != nil {
-//	            t.callback(ctx, result)
-//	        }
-//	    }()
-//	    return AsyncResult("Async task started")
-//	}
-type AsyncCallback func(ctx context.Context, result *types.ToolResult)
 
 type AsyncTool interface {
 	Tool
@@ -64,3 +48,20 @@ func ToolSchema(tool Tool) map[string]any {
 		},
 	}
 }
+
+// AsyncCallback is a function type for async processes to notify completion with results
+// This is called by the async tool
+
+// ctx parameter allows the callback to be canceled if the agent is shutting down. The restult parameter contains the tool's exec result
+//
+//	func (t *MyAsyncTool) Execute(ctx context.Context, args map[string]interface{}) *ToolResult {
+//	    /*Start async work in background*/
+//	    go func() {
+//	        result := doAsyncWork()
+//	        if t.callback != nil {
+//	            t.callback(ctx, result)
+//	        }
+//	    }()
+//	    return AsyncResult("Async task started")
+//	}
+type AsyncCallback func(ctx context.Context, result *types.ToolResult)

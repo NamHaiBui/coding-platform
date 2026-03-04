@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/nambui/coding-platform/internal/config"
+	"github.com/nambui/coding-platform/internal/tracing"
 	"github.com/nambui/coding-platform/internal/types"
 )
 
@@ -46,7 +47,19 @@ func (r *Router) Chat(ctx context.Context, providerName string, messages []types
 	if !ok {
 		return nil, fmt.Errorf("provider not found: %s", providerName)
 	}
-	return p.Chat(ctx, messages, tools, model, options)
+	ctx, span := tracing.StartLLMSpan(ctx, providerName, model)
+	resp, err := p.Chat(ctx, messages, tools, model, options)
+	promptTok, compTok, totalTok, toolCalls := 0, 0, 0, 0
+	if resp != nil {
+		if resp.Usage != nil {
+			promptTok = resp.Usage.PromptTokens
+			compTok = resp.Usage.CompletionTokens
+			totalTok = resp.Usage.TotalTokens
+		}
+		toolCalls = len(resp.ToolCalls)
+	}
+	tracing.EndLLMSpan(span, promptTok, compTok, totalTok, toolCalls, err)
+	return resp, err
 }
 
 // ChatStream routes a streaming chat request to the specified provider (or default if empty)
@@ -58,7 +71,22 @@ func (r *Router) ChatStream(ctx context.Context, providerName string, messages [
 	if !ok {
 		return nil, fmt.Errorf("provider not found: %s", providerName)
 	}
-	return p.ChatStream(ctx, messages, tools, model, options)
+	_, span := tracing.StartLLMSpan(ctx, providerName, model)
+	ch, err := p.ChatStream(ctx, messages, tools, model, options)
+	if err != nil {
+		tracing.EndLLMSpan(span, 0, 0, 0, 0, err)
+		return nil, err
+	}
+	// Wrap the channel to end the span when streaming completes
+	wrapped := make(chan types.StreamDelta)
+	go func() {
+		defer span.End()
+		defer close(wrapped)
+		for delta := range ch {
+			wrapped <- delta
+		}
+	}()
+	return wrapped, nil
 }
 
 // GetProvider returns a specific provider by name

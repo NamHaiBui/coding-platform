@@ -13,6 +13,7 @@ type Config struct {
 	Tools     ToolsConfig     `json:"tools"`
 	LLM       LLMConfig       `json:"llm"`
 	CLI       CLIConfig       `json:"cli"`
+	Tracing   TracingConfig   `json:"tracing"`
 }
 
 type CLIConfig struct {
@@ -74,6 +75,16 @@ type SandboxConfig struct {
 	NetworkName       string `json:"network_name"`
 }
 
+// TracingConfig controls OpenTelemetry distributed tracing.
+type TracingConfig struct {
+	Enabled      bool    `json:"enabled"`       // master on/off switch
+	Exporter     string  `json:"exporter"`      // "otlp", "stdout", "none"
+	OTLPEndpoint string  `json:"otlp_endpoint"` // e.g. "localhost:4318"
+	OTLPInsecure bool    `json:"otlp_insecure"` // skip TLS for local dev
+	ServiceName  string  `json:"service_name"`  // e.g. "coding-platform"
+	SampleRate   float64 `json:"sample_rate"`   // 0.0–1.0 (1.0 = trace everything)
+}
+
 func Load() (*Config, error) {
 	configPath := os.Getenv("CONFIG_PATH")
 	if configPath == "" {
@@ -127,6 +138,14 @@ func defaultConfig() *Config {
 		Sandbox: SandboxConfig{
 			DockerComposePath: "./sandbox/docker-compose.yml",
 			NetworkName:       "coding-platform-sandbox",
+		},
+		Tracing: TracingConfig{
+			Enabled:      false,
+			Exporter:     "stdout",
+			OTLPEndpoint: "localhost:4318",
+			OTLPInsecure: true,
+			ServiceName:  "coding-platform",
+			SampleRate:   1.0,
 		},
 	}
 }

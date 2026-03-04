@@ -182,8 +182,6 @@ type TaskStatus string
 const (
 	TaskStatusBacklog  TaskStatus = "backlog"
 	TaskStatusFrontend TaskStatus = "frontend"
-	TaskStatusContract TaskStatus = "contract"
-	TaskStatusBackend  TaskStatus = "backend"
 	TaskStatusTesting  TaskStatus = "testing"
 	TaskStatusReview   TaskStatus = "review"
 	TaskStatusDone     TaskStatus = "done"

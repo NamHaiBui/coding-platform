@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"sync"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
@@ -16,18 +18,17 @@ import (
 type Server struct {
 	app          *fiber.App
 	config       *config.Config
-	bus          *bus.MessageBus
+	bus          *bus.MessageBusv2
 	orchestrator *orchestrator.Orchestrator
 }
 
-func New(cfg *config.Config, msgBus *bus.MessageBus, orch *orchestrator.Orchestrator) *Server {
+func New(cfg *config.Config, msgBus *bus.MessageBusv2, orch *orchestrator.Orchestrator) *Server {
 	app := fiber.New(fiber.Config{ErrorHandler: defaultErrorHandler})
 	app.Use(cors.New())
 	app.Use(logger.New())
 
 	s := &Server{app: app, config: cfg, bus: msgBus, orchestrator: orch}
 	s.registerRoutes()
-	go s.startMessageBusListener()
 	return s
 }
 
@@ -87,7 +88,12 @@ func (s *Server) registerRoutes() {
 		if err := c.BodyParser(&body); err != nil {
 			return c.Status(400).JSON(fiber.Map{"error": "invalid body"})
 		}
-		s.bus.PublishInbound(c.Params("id"), body.Content, nil)
+		_ = s.bus.PublishInbound(c.Context(), bus.InboundMessage{
+			Channel:    "http",
+			ChatID:     c.Params("id"),
+			Content:    body.Content,
+			SessionKey: c.Params("id"),
+		})
 		return c.JSON(fiber.Map{"status": "received"})
 	})
 
@@ -99,7 +105,12 @@ func (s *Server) registerRoutes() {
 		if err := c.BodyParser(&body); err != nil {
 			return c.Status(400).JSON(fiber.Map{"error": "invalid body"})
 		}
-		s.bus.PublishInbound(c.Params("id"), body.Content, nil)
+		_ = s.bus.PublishInbound(c.Context(), bus.InboundMessage{
+			Channel:    "http",
+			ChatID:     c.Params("id"),
+			Content:    body.Content,
+			SessionKey: c.Params("id"),
+		})
 		return c.JSON(fiber.Map{"status": "continued"})
 	})
 
@@ -147,51 +158,119 @@ func (s *Server) registerRoutes() {
 		return fiber.ErrUpgradeRequired
 	})
 
-	// WebSocket handler
+	// WebSocket handler — each connection fans out outbound/agent/kanban messages
+	// for the requested session.
 	s.app.Get("/ws/:session_id", websocket.New(func(conn *websocket.Conn) {
 		sessionID := conn.Params("session_id")
-		outboundCh := s.bus.Subscribe(bus.MessageTypeOutbound)
-		agentCh := s.bus.Subscribe(bus.MessageTypeAgent)
-		kanbanCh := s.bus.Subscribe(bus.MessageTypeKanban)
-		defer func() {
-			s.bus.Unsubscribe(bus.MessageTypeOutbound, outboundCh)
-			s.bus.Unsubscribe(bus.MessageTypeAgent, agentCh)
-			s.bus.Unsubscribe(bus.MessageTypeKanban, kanbanCh)
-			_ = conn.Close()
-		}()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// wireMessage is a unified JSON envelope sent over the WebSocket.
+		type wireMessage struct {
+			Type      string                 `json:"type"`
+			SessionID string                 `json:"session_id"`
+			AgentID   string                 `json:"agent_id,omitempty"`
+			Content   string                 `json:"content,omitempty"`
+			Metadata  map[string]interface{} `json:"metadata,omitempty"`
+		}
+
+		// writeMu serialises writes to the WebSocket connection.
+		var writeMu sync.Mutex
+		send := func(data []byte) bool {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			return conn.WriteMessage(websocket.TextMessage, data) == nil
+		}
 
 		// Read messages from client and publish as inbound
 		go func() {
+			defer cancel()
 			for {
 				_, msg, err := conn.ReadMessage()
 				if err != nil {
 					return
 				}
-				s.bus.PublishInbound(sessionID, string(msg), nil)
+				_ = s.bus.PublishInbound(ctx, bus.InboundMessage{
+					Channel:    "ws",
+					ChatID:     sessionID,
+					Content:    string(msg),
+					SessionKey: sessionID,
+				})
 			}
 		}()
 
-		// Fan out bus messages to WS client
-		for {
-			var m bus.Message
-			select {
-			case m = <-outboundCh:
-			case m = <-agentCh:
-			case m = <-kanbanCh:
-			}
-			if m.SessionID != sessionID {
-				continue
-			}
-			data, _ := json.Marshal(m)
-			if err := conn.WriteMessage(1, data); err != nil {
-				return
-			}
-		}
-	}))
-}
+		// Fan-out goroutines — one per message type
+		var wg sync.WaitGroup
+		wg.Add(3)
 
-func (s *Server) startMessageBusListener() {
-	// Intentionally empty — WS handlers subscribe directly
+		go func() {
+			defer wg.Done()
+			for {
+				msg, ok := s.bus.SubscribeOutbound(ctx)
+				if !ok {
+					return
+				}
+				if msg.ChatID != sessionID {
+					continue
+				}
+				data, _ := json.Marshal(wireMessage{
+					Type:      "outbound",
+					SessionID: msg.ChatID,
+					Content:   msg.Content,
+				})
+				if !send(data) {
+					return
+				}
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+			for {
+				msg, ok := s.bus.SubscribeAgent(ctx)
+				if !ok {
+					return
+				}
+				if msg.SessionID != sessionID {
+					continue
+				}
+				data, _ := json.Marshal(wireMessage{
+					Type:      "agent",
+					SessionID: msg.SessionID,
+					AgentID:   msg.AgentID,
+					Content:   msg.Content,
+					Metadata:  msg.Metadata,
+				})
+				if !send(data) {
+					return
+				}
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+			for {
+				msg, ok := s.bus.SubscribeKanban(ctx)
+				if !ok {
+					return
+				}
+				if msg.SessionID != sessionID {
+					continue
+				}
+				data, _ := json.Marshal(wireMessage{
+					Type:      "kanban",
+					SessionID: msg.SessionID,
+					Metadata:  msg.Metadata,
+				})
+				if !send(data) {
+					return
+				}
+			}
+		}()
+
+		wg.Wait()
+		_ = conn.Close()
+	}))
 }
 
 func defaultErrorHandler(c *fiber.Ctx, err error) error {

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -179,11 +178,9 @@ func (t *ExecTool) Execute(ctx context.Context, args map[string]any) *types.Tool
 	defer cancel()
 
 	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(cmdCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", command)
-	} else {
-		cmd = exec.CommandContext(cmdCtx, "sh", "-c", command)
-	}
+	
+	cmd = exec.CommandContext(cmdCtx, "sh", "-c", command)
+	
 	if cwd != "" {
 		cmd.Dir = cwd
 	}

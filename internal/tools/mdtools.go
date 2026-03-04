@@ -20,14 +20,20 @@ func NewUpdateMDTool(fn func(sessionID, filename, content string) error) *Update
 
 func (t *UpdateMDTool) Name() string { return "update_md" }
 func (t *UpdateMDTool) Description() string {
-	return "Update a markdown file in the .agents/ directory with status or results"
+	return "Update "
 }
 func (t *UpdateMDTool) Parameters() map[string]interface{} {
 	return map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
-			"filename": map[string]interface{}{"type": "string", "description": "Filename in .agents/ (e.g. 'frontend-status.md')"},
-			"content":  map[string]interface{}{"type": "string", "description": "Content to write"},
+			"path": map[string]interface{}{
+				"type": "string", 
+				"description": "Filename of the markdown in .agents/ (e.g. '.frontend-status.md')",
+			},
+			"content":  map[string]interface{}{
+				"type": "string", 
+				"description": "Content to write",
+			},
 		},
 		"required": []string{"filename", "content"},
 	}

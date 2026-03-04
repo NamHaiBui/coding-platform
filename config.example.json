@@ -14,7 +14,7 @@
         "endpoint": "http://localhost:8001/v1",
         "api_key": "",
         "model": "llama3.2",
-        "max_tokens": 32356
+        "max_tokens": 8192
       },
       "openai": {
         "type": "openai",

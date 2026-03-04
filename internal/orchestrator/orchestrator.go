@@ -14,11 +14,16 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/nambui/coding-platform/internal/agent"
+	"github.com/nambui/coding-platform/internal/agents"
+	"github.com/nambui/coding-platform/internal/agents/analyzer_agent"
+	"github.com/nambui/coding-platform/internal/agents/frontend_agent"
+	"github.com/nambui/coding-platform/internal/agents/reviewer_agent"
+	"github.com/nambui/coding-platform/internal/agents/tester_agent"
 	"github.com/nambui/coding-platform/internal/bus"
 	"github.com/nambui/coding-platform/internal/config"
 	"github.com/nambui/coding-platform/internal/provider"
 	"github.com/nambui/coding-platform/internal/tools"
+	"github.com/nambui/coding-platform/internal/tracing"
 	"github.com/nambui/coding-platform/internal/types"
 	"github.com/nambui/coding-platform/internal/workspace"
 )
@@ -56,7 +61,8 @@ Format your response as a Markdown bullet list covering:
 - Agent actions and their outcomes
 - User instructions and prompts
 - Key decisions and preferences established
-- Current project state`
+- Current project state
+`
 
 // SessionState tracks the state of an active coding session
 type SessionState struct {
@@ -138,17 +144,15 @@ func defaultToolGovernancePolicy() *ToolGovernancePolicy {
 	return &ToolGovernancePolicy{
 		AllowedToolsByAgent: map[string][]string{
 			"analyzer":       {"read_file", "list_dir", "update_md", "dependency_graph"},
-			"frontend_coder": {"read_file", "write_file", "list_dir", "update_md", "dependency_graph", "exec", "frontend_scaffold", "frontend_install", "frontend_build", "frontend_dev_check", "test_scaffold", "test_run"},
-			"backend_coder":  {"read_file", "write_file", "list_dir", "update_md", "dependency_graph", "exec"},
+			"frontend_coder": {"read_file", "write_file", "list_dir", "update_md", "dependency_graph", "exec", "frontend_scaffold", "frontend_install", "frontend_build", "frontend_dev_check", "frontend_check_all", "frontend_lint", "frontend_test", "test_scaffold", "test_run"},
 			"tester":         {"read_file", "list_dir", "update_md", "dependency_graph", "exec", "frontend_check_all", "frontend_install", "frontend_lint", "frontend_build", "frontend_test", "frontend_dev_check", "test_scaffold", "test_run", "test_coverage", "test_check_all"},
 			"reviewer":       {"read_file", "list_dir", "update_md", "dependency_graph", "exec"},
 		},
 		ContextBudgetByAgent: map[string]int{
-			"analyzer":       4192,
-			"frontend_coder": 4192,
-			"backend_coder":  4192,
-			"tester":         4192,
-			"reviewer":       4192,
+			"analyzer":       8192,
+			"frontend_coder": 8192,
+			"tester":         8192,
+			"reviewer":       8192,
 		},
 	}
 }
@@ -156,15 +160,14 @@ func defaultToolGovernancePolicy() *ToolGovernancePolicy {
 // Orchestrator manages the full multi-agent workflow
 type Orchestrator struct {
 	config            *config.Config
-	bus               *bus.MessageBus
+	bus               *bus.MessageBusv2
 	workspace         *workspace.Manager
 	router            *provider.Router
 	toolRegistry      *tools.ToolRegistry
-	analyzer          *agent.Analyzer
-	frontendCoder     *agent.FrontendCoder
-	backendCoder      *agent.BackendCoder
-	tester            *agent.Tester
-	reviewer          *agent.Reviewer
+	analyzer          *analyzer_agent.Analyzer
+	frontendCoder     *frontend_agent.FrontendCoder
+	tester            *tester_agent.Tester
+	reviewer          *reviewer_agent.Reviewer
 	sessions          map[string]*SessionState
 	stateFilePath     string
 	cleanupPolicy     CleanupPolicy
@@ -174,7 +177,7 @@ type Orchestrator struct {
 	mu                sync.RWMutex
 }
 
-func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manager) *Orchestrator {
+func New(cfg *config.Config, msgBus *bus.MessageBusv2, wsManager *workspace.Manager) *Orchestrator {
 	router, err := provider.NewRouter(cfg)
 	if err != nil {
 		log.Fatalf("provider router: %v", err)
@@ -185,11 +188,8 @@ func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manage
 	reg.Register(tools.NewWriteFileTool(cfg.Workspace.BasePath))
 	reg.Register(tools.NewListDirTool(cfg.Workspace.BasePath))
 	reg.Register(tools.NewDependencyGraphTool(cfg.Workspace.BasePath))
+	reg.Register(tools.NewErrorStackTool())
 	reg.Register(tools.NewExecToolWithConfig(cfg.Workspace.BasePath, true, cfg))
-
-	reg.Register(tools.NewUpdateMDTool(func(sessionID, filename, content string) error {
-		return wsManager.WriteMDFile(sessionID, filename, content)
-	}))
 
 	// Pre-built frontend tools — generators & checkers that replace raw exec calls.
 	reg.Register(tools.NewFrontendScaffoldTool(cfg.Workspace.BasePath))
@@ -218,9 +218,9 @@ func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manage
 	}
 
 	// Build agent options – include skills directory when configured.
-	var agentOpts []agent.AgentOption
+	var agentOpts []agents.AgentOption
 	if cfg.Workspace.SkillsPath != "" {
-		agentOpts = append(agentOpts, agent.WithSkillsDir(cfg.Workspace.SkillsPath))
+		agentOpts = append(agentOpts, agents.WithSkillsDir(cfg.Workspace.SkillsPath))
 		log.Printf("[orchestrator] Using workspace skills from %s", cfg.Workspace.SkillsPath)
 	}
 
@@ -230,11 +230,10 @@ func New(cfg *config.Config, msgBus *bus.MessageBus, wsManager *workspace.Manage
 		workspace:         wsManager,
 		router:            router,
 		toolRegistry:      reg,
-		analyzer:          agent.NewAnalyzer(router, reg, agentOpts...),
-		frontendCoder:     agent.NewFrontendCoder(router, reg, agentOpts...),
-		backendCoder:      agent.NewBackendCoder(router, reg, agentOpts...),
-		tester:            agent.NewTester(router, reg, agentOpts...),
-		reviewer:          agent.NewReviewer(router, reg, agentOpts...),
+		analyzer:          analyzer_agent.NewAnalyzer(router, reg, agentOpts...),
+		frontendCoder:     frontend_agent.NewFrontendCoder(router, reg, agentOpts...),
+		tester:            tester_agent.NewTester(router, reg, agentOpts...),
+		reviewer:          reviewer_agent.NewReviewer(router, reg, agentOpts...),
 		sessions:          make(map[string]*SessionState),
 		stateFilePath:     filepath.Join(cfg.Workspace.BasePath, ".orchestrator", "sessions.json"),
 		cleanupPolicy:     NoopCleanupPolicy{},
@@ -261,7 +260,6 @@ func (o *Orchestrator) applyToolPolicyToAgents() {
 	agents := map[string]limiter{
 		"analyzer":       o.analyzer,
 		"frontend_coder": o.frontendCoder,
-		"backend_coder":  o.backendCoder,
 		"tester":         o.tester,
 		"reviewer":       o.reviewer,
 	}
@@ -269,6 +267,54 @@ func (o *Orchestrator) applyToolPolicyToAgents() {
 		if limit, ok := o.toolPolicy.ContextBudgetByAgent[name]; ok {
 			a.SetContextTokenLimit(limit)
 		}
+	}
+}
+
+// EnablePlanner turns on planning for the named agents.
+// If no names are provided, it enables planning for ALL agents.
+func (o *Orchestrator) EnablePlanner(agentNames ...string) {
+	agentMap := o.codingAgentMap()
+	if len(agentNames) == 0 {
+		for _, a := range agentMap {
+			a.SetPlannerEnabled(true)
+		}
+		log.Printf("[orchestrator] Planner enabled for ALL agents")
+		return
+	}
+	for _, name := range agentNames {
+		if a, ok := agentMap[name]; ok {
+			a.SetPlannerEnabled(true)
+			log.Printf("[orchestrator] Planner enabled for %s", name)
+		}
+	}
+}
+
+// DisablePlanner turns off planning for the named agents.
+// If no names are provided, it disables planning for ALL agents.
+func (o *Orchestrator) DisablePlanner(agentNames ...string) {
+	agentMap := o.codingAgentMap()
+	if len(agentNames) == 0 {
+		for _, a := range agentMap {
+			a.SetPlannerEnabled(false)
+		}
+		log.Printf("[orchestrator] Planner disabled for ALL agents")
+		return
+	}
+	for _, name := range agentNames {
+		if a, ok := agentMap[name]; ok {
+			a.SetPlannerEnabled(false)
+			log.Printf("[orchestrator] Planner disabled for %s", name)
+		}
+	}
+}
+
+// codingAgentMap returns a lookup of all agents.
+func (o *Orchestrator) codingAgentMap() map[string]agents.CodingAgent {
+	return map[string]agents.CodingAgent{
+		"analyzer":       o.analyzer,
+		"frontend_coder": o.frontendCoder,
+		"tester":         o.tester,
+		"reviewer":       o.reviewer,
 	}
 }
 
@@ -327,7 +373,7 @@ func (o *Orchestrator) CreateSession(ctx context.Context, htmlContent string) (s
 	o.mu.Unlock()
 
 	o.appendOrchestratorLog(id, "Session created")
-	o.bus.PublishKanban(id, map[string]interface{}{"action": "session_created", "status": "initialized"})
+	o.publishKanban(id, map[string]interface{}{"action": "session_created", "status": "initialized"})
 	return id, nil
 }
 
@@ -441,13 +487,12 @@ func (o *Orchestrator) GetCostSummary(_ context.Context, id string) (*CostSummar
 }
 
 func estimateModelCostUSD(model string, promptTokens, completionTokens int) float64 {
+	// TODO: This is not accurate and just placeholder
 	pricingPerM := map[string]struct{ in, out float64 }{
-		"gpt-4o":            {in: 5.0, out: 15.0},
-		"gpt-4o-mini":       {in: 0.15, out: 0.6},
-		"gpt-4.1":           {in: 2.0, out: 8.0},
-		"gpt-4.1-mini":      {in: 0.4, out: 1.6},
-		"claude-3-5-sonnet": {in: 3.0, out: 15.0},
-		"claude-3-7-sonnet": {in: 3.0, out: 15.0},
+		"claude-3.5-sonnet": {in: 3.0, out: 15.0},
+		"claude-3.7-sonnet": {in: 3.0, out: 15.0},
+		"claude-4.6-sonnet": {in: 3.0, out: 15.0},
+		"claude-4.5-opus":   {in: 9.0, out: 45.0},
 	}
 	m := strings.ToLower(strings.TrimSpace(model))
 	for key, p := range pricingPerM {
@@ -460,18 +505,27 @@ func estimateModelCostUSD(model string, promptTokens, completionTokens int) floa
 
 // listenInbound routes inbound messages to the appropriate phase handler
 func (o *Orchestrator) listenInbound() {
-	ch := o.bus.Subscribe(bus.MessageTypeInbound)
-	for msg := range ch {
+	ctx := context.Background()
+	for {
+		msg, ok := o.bus.ConsumeInbound(ctx)
+		if !ok {
+			return
+		}
 		go o.routeMessage(context.Background(), msg)
 	}
 }
 
-func (o *Orchestrator) routeMessage(ctx context.Context, msg bus.Message) {
+func (o *Orchestrator) routeMessage(ctx context.Context, msg bus.InboundMessage) {
+	sessionID := msg.SessionKey
+	if sessionID == "" {
+		sessionID = msg.ChatID
+	}
+
 	o.mu.RLock()
-	state, ok := o.sessions[msg.SessionID]
+	state, ok := o.sessions[sessionID]
 	o.mu.RUnlock()
 	if !ok {
-		o.bus.PublishOutbound(msg.SessionID, "Session not found", nil)
+		o.publishOutbound(sessionID, "Session not found")
 		return
 	}
 
@@ -481,13 +535,15 @@ func (o *Orchestrator) routeMessage(ctx context.Context, msg bus.Message) {
 	case "confirmation_pending":
 		o.phaseConfirm(ctx, state, msg.Content)
 	case "executing":
-		o.bus.PublishOutbound(msg.SessionID, "Execution in progress…", nil)
+		o.publishOutbound(sessionID, "Execution in progress…")
 	case "awaiting_user_review":
 		o.phaseUserReview(ctx, state, msg.Content)
 	case "requires_human":
 		o.phaseUserReview(ctx, state, msg.Content)
+	case "done":
+		o.publishOutbound(sessionID, "Session is complete. Start a new session for another task.")
 	default:
-		o.bus.PublishOutbound(msg.SessionID, fmt.Sprintf("Unknown phase: %s", state.CurrentPhase), nil)
+		o.publishOutbound(sessionID, fmt.Sprintf("Unknown phase: %s", state.CurrentPhase))
 	}
 }
 
@@ -495,35 +551,36 @@ func (o *Orchestrator) routeMessage(ctx context.Context, msg bus.Message) {
 func (o *Orchestrator) phaseAnalyze(ctx context.Context, state *SessionState) {
 	o.setPhase(state, "analyzing")
 	o.setTaskStatus(state.ID, "analyze", types.TaskStatusTesting, "Analyzing HTML input")
-	o.bus.PublishAgent(state.ID, "analyzer", "Analysing HTML…", nil)
-	o.bus.PublishOutbound(state.ID, "🔍 Analysing your HTML…", nil)
+	o.publishAgent(state.ID, "analyzer", "Analysing HTML…", nil)
+	o.publishOutbound(state.ID, "🔍 Analysing your HTML…")
 
 	go func() {
-		result, err := o.analyzer.Analyze(ctx, &agent.AnalyzerContext{SessionID: state.ID, HTML: state.HTMLContent})
+		analyzeCtx, analyzeSpan := tracing.StartPhaseSpan(ctx, state.ID, "analyze")
+		defer analyzeSpan.End()
+
+		// Persist the original HTML so every downstream agent can reference it.
+		if err := o.workspace.WriteMDFile(state.ID, ".agents/original-design.html", state.HTMLContent); err != nil {
+			log.Printf("[orchestrator] failed to save original HTML: %v", err)
+		}
+
+		result, err := o.analyzer.Analyze(analyzeCtx, &analyzer_agent.AnalyzerContext{SessionID: state.ID, HTML: state.HTMLContent})
 		if err != nil {
 			o.setTaskStatus(state.ID, "analyze", types.TaskStatusFailed, err.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Analysis failed: %v", err), nil)
+			o.publishOutbound(state.ID, fmt.Sprintf("Analysis failed: %v", err))
 			o.setPhase(state, "initialization")
 			return
 		}
 		if err := o.requireReport(state.ID, ".agents/analyzer-output.md", "# Analyzer Output"); err != nil {
 			o.setTaskStatus(state.ID, "analyze", types.TaskStatusFailed, err.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Analysis report missing/invalid: %v", err), nil)
+			o.publishOutbound(state.ID, fmt.Sprintf("Analysis report missing/invalid: %v", err))
 			o.setPhase(state, "initialization")
 			return
 		}
 		o.recordUsage(state.ID, "analyzer", result.Usage)
 		o.setTaskStatus(state.ID, "analyze", types.TaskStatusDone, "Analysis complete")
 		o.setPhase(state, "confirmation_pending")
-		o.bus.PublishAgent(state.ID, "analyzer", "Analysis complete", map[string]interface{}{
-			"components": len(result.Components),
-			"pages":      len(result.Pages),
-			"endpoints":  len(result.APIEndpoints),
-		})
-		o.bus.PublishOutbound(state.ID, fmt.Sprintf(
-			"✅ Analysis complete!\n- **%d** components  \n- **%d** pages  \n- **%d** API endpoints\n\nType **proceed** to start generating the application.",
-			len(result.Components), len(result.Pages), len(result.APIEndpoints),
-		), nil)
+		o.publishAgent(state.ID, "analyzer", "Analysis complete", nil)
+		o.publishOutbound(state.ID, "✅ Analysis complete! Implementation blueprint written to analyzer-output.md.\n\nType **proceed** to start generating the application.")
 	}()
 }
 
@@ -531,20 +588,20 @@ func (o *Orchestrator) phaseAnalyze(ctx context.Context, state *SessionState) {
 func (o *Orchestrator) phaseConfirm(ctx context.Context, state *SessionState, content string) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
-		o.bus.PublishOutbound(state.ID, "📝 Please share your thoughts on the generated output before we continue.", nil)
+		o.publishOutbound(state.ID, "📝 Please share your thoughts on the generated output before we continue.")
 		return
 	}
 
-	o.bus.PublishOutbound(state.ID, "💬 Processing your feedback…", nil)
+	o.publishOutbound(state.ID, "💬 Processing your feedback…")
 	switch content {
 	case "proceed", "yes", "y":
 		o.setPhase(state, "executing")
 		o.setStatus(state, "running")
 		o.appendOrchestratorLog(state.ID, "User confirmed — starting execution")
-		o.bus.PublishOutbound(state.ID, "🚀 Starting artifact generation…", nil)
+		o.publishOutbound(state.ID, "🚀 Starting artifact generation…")
 		go o.runWorkflow(ctx, state)
 	default:
-		o.bus.PublishOutbound(state.ID, "Type **proceed** when you are ready to generate.", nil)
+		o.publishOutbound(state.ID, "Type **proceed** when you are ready to generate.")
 	}
 }
 
@@ -552,11 +609,11 @@ func (o *Orchestrator) phaseConfirm(ctx context.Context, state *SessionState, co
 func (o *Orchestrator) phaseUserReview(ctx context.Context, state *SessionState, content string) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
-		o.bus.PublishOutbound(state.ID, "📝 Please share your thoughts on the generated output before we continue.", nil)
+		o.publishOutbound(state.ID, "📝 Please share your thoughts on the generated output before we continue.")
 		return
 	}
 
-	o.bus.PublishOutbound(state.ID, "💬 Processing your feedback…", nil)
+	o.publishOutbound(state.ID, "💬 Processing your feedback…")
 
 	// Check if feedback contains sentiment terms via fuzzy match
 	match := feedbackRegex.FindStringSubmatch(trimmed)
@@ -565,7 +622,7 @@ func (o *Orchestrator) phaseUserReview(ctx context.Context, state *SessionState,
 		o.recordUserFeedback(state, trimmed, "POSITIVE", trimmed)
 		o.setPhase(state, "done")
 		o.setStatus(state, "completed")
-		o.bus.PublishOutbound(state.ID, "✅ Thank you! Feedback recorded.", nil)
+		o.publishOutbound(state.ID, "✅ Thank you! Feedback recorded.")
 		return
 	}
 
@@ -604,17 +661,17 @@ func (o *Orchestrator) phaseUserReview(ctx context.Context, state *SessionState,
 	case "backtrack":
 		o.setPhase(state, "executing")
 		o.setStatus(state, "running")
-		o.bus.PublishOutbound(state.ID, "⏪ Understood — reverting and re-running the workflow with your feedback…", nil)
+		o.publishOutbound(state.ID, "⏪ Understood — reverting and re-running the workflow with your feedback…")
 		go o.runWorkflow(ctx, state)
 	case "negative":
 		o.setPhase(state, "executing")
 		o.setStatus(state, "running")
-		o.bus.PublishOutbound(state.ID, "🔧 Got it — applying fixes based on your feedback…", nil)
+		o.publishOutbound(state.ID, "🔧 Got it — applying fixes based on your feedback…")
 		go o.runWorkflow(ctx, state)
 	default: // positive
 		o.setPhase(state, "done")
 		o.setStatus(state, "completed")
-		o.bus.PublishOutbound(state.ID, "✅ Great! Feedback recorded. Session complete.", nil)
+		o.publishOutbound(state.ID, "✅ Great! Feedback recorded. Session complete.")
 	}
 }
 
@@ -696,8 +753,41 @@ func (o *Orchestrator) readAgentReport(sessionID, relPath string) string {
 	return content
 }
 
-// runWorkflow executes the full Frontend → Contract → Backend → Test → Review loop
+// frontendCheckResult holds the outcome of an orchestrator-driven frontend_check_all verification.
+type frontendCheckResult struct {
+	passed  bool
+	output  string // full markdown table for agent context
+	summary string // short one-liner for logs
+}
+
+// runFrontendCheckAll executes the frontend_check_all tool directly and returns structured results.
+// This is the orchestrator's build verification gate — it runs OUTSIDE the agent loop.
+func (o *Orchestrator) runFrontendCheckAll(ctx context.Context, sessionID string) frontendCheckResult {
+	tool := tools.NewFrontendCheckAllTool(o.config.Workspace.BasePath)
+	result := tool.Execute(ctx, map[string]any{"session_id": sessionID})
+	if result == nil {
+		return frontendCheckResult{passed: false, output: "frontend_check_all returned nil", summary: "nil result"}
+	}
+	output := result.ForLLM
+	passed := !result.IsError
+	summary := "passed"
+	if !passed {
+		// Extract the summary line from the markdown table.
+		for _, line := range strings.Split(output, "\n") {
+			if strings.Contains(line, "**Summary:**") {
+				summary = strings.TrimSpace(line)
+				break
+			}
+		}
+	}
+	return frontendCheckResult{passed: passed, output: output, summary: summary}
+}
+
+// runWorkflow executes the full Frontend → Test → Review loop
 func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
+	ctx, workflowSpan := tracing.StartWorkflowSpan(ctx, state.ID)
+	defer workflowSpan.End()
+
 	// Cross-loop memory: carry forward the last report contents so agents can
 	// see what they (and other agents) did in the previous iteration.
 	var prevFrontendReport, prevTesterReport, prevReviewerReport string
@@ -709,38 +799,80 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		o.persistSessionsLocked()
 		o.mu.Unlock()
 		log.Printf("[orchestrator] session=%s loop=%d/%d", state.ID, state.LoopCount, state.MaxLoops)
+		loopCtx, loopSpan := tracing.StartLoopSpan(ctx, state.ID, state.LoopCount)
 
 		o.setTaskStatus(state.ID, "frontend", types.TaskStatusFrontend, fmt.Sprintf("Loop %d", state.LoopCount))
-		o.bus.PublishAgent(state.ID, "frontend_coder", "Generating frontend…", map[string]interface{}{"loop": state.LoopCount})
-		o.bus.PublishOutbound(state.ID, fmt.Sprintf("🧩 Loop %d — Generating frontend…", state.LoopCount), nil)
-		frontendUsage, err := o.frontendCoder.Generate(ctx, &agent.FrontendCoderContext{
+		o.publishAgent(state.ID, "frontend_coder", "Generating frontend…", map[string]interface{}{"loop": state.LoopCount})
+		o.publishOutbound(state.ID, fmt.Sprintf("🧩 Loop %d — Generating frontend…", state.LoopCount))
+		feCtx, feSpan := tracing.StartPhaseSpan(loopCtx, state.ID, "frontend")
+		fctx := &frontend_agent.FrontendCoderContext{
 			SessionID:        state.ID,
 			LoopCount:        state.LoopCount,
 			PriorReport:      prevFrontendReport,
 			ReviewerFeedback: prevReviewerReport,
 			TesterReport:     prevTesterReport,
-		})
+		}
+		frontendUsage, err := o.frontendCoder.Generate(feCtx, fctx)
 		if err != nil {
 			o.setTaskStatus(state.ID, "frontend", types.TaskStatusFailed, err.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Frontend generation failed: %v", err), nil)
+			o.publishOutbound(state.ID, fmt.Sprintf("Frontend generation failed: %v", err))
+			feSpan.End()
+			loopSpan.End()
 			continue
 		}
 		o.recordUsage(state.ID, "frontend_coder", frontendUsage)
-		o.ensureAgentReport(ctx, state, "frontend_coder", ".agents/frontend-status.md", "# Frontend Status")
-		o.setTaskStatus(state.ID, "frontend", types.TaskStatusDone, "Frontend generation complete")
-		o.recordProjectActivity(ctx, state, "frontend_coder", "Frontend generated")
+		o.ensureAgentReport(feCtx, state, "frontend_coder", ".agents/frontend-status.md", "# Frontend Status")
+
+		// ── Build Verification Gate ──────────────────────────────────
+		// Run frontend_check_all to verify the site actually works.
+		// If it fails, give the frontend coder up to 2 focused fix attempts.
+		const maxVerifyAttempts = 2
+		buildVerified := false
+		for attempt := 0; attempt < maxVerifyAttempts; attempt++ {
+			checkResult := o.runFrontendCheckAll(feCtx, state.ID)
+			if checkResult.passed {
+				buildVerified = true
+				o.publishOutbound(state.ID, "✅ Frontend build verified — all checks passed.")
+				break
+			}
+			o.publishOutbound(state.ID, fmt.Sprintf("⚠️ Frontend build verification failed (attempt %d/%d). Requesting targeted fixes…", attempt+1, maxVerifyAttempts))
+			o.appendOrchestratorLog(state.ID, fmt.Sprintf("Build verification attempt %d failed: %s", attempt+1, checkResult.summary))
+			fixUsage, fixErr := o.frontendCoder.VerifyBuild(feCtx, fctx, checkResult.output)
+			if fixErr != nil {
+				o.appendOrchestratorLog(state.ID, fmt.Sprintf("VerifyBuild call failed: %v", fixErr))
+				break
+			}
+			o.recordUsage(state.ID, "frontend_coder", fixUsage)
+		}
+		if !buildVerified {
+			// Final check after all fix attempts.
+			final := o.runFrontendCheckAll(feCtx, state.ID)
+			buildVerified = final.passed
+			if buildVerified {
+				o.publishOutbound(state.ID, "✅ Frontend build verified after fixes.")
+			} else {
+				o.appendOrchestratorLog(state.ID, "Build verification exhausted — proceeding to tester with red build")
+				o.publishOutbound(state.ID, "⚠️ Frontend build still failing after fix attempts — proceeding to tester.")
+			}
+		}
+
+		if buildVerified {
+			o.setTaskStatus(state.ID, "frontend", types.TaskStatusDone, "Frontend verified — build green")
+		} else {
+			o.setTaskStatus(state.ID, "frontend", types.TaskStatusDone, "Frontend generated — build has issues")
+		}
+		o.recordProjectActivity(feCtx, state, "frontend_coder", fmt.Sprintf("Frontend generated (verified=%t)", buildVerified))
+		feSpan.End()
 
 		// Snapshot the current frontend report for tester/reviewer context.
 		curFrontendReport := o.readAgentReport(state.ID, ".agents/frontend-status.md")
 
-		// ── Backend (disabled) ──
-		o.setTaskStatus(state.ID, "backend", types.TaskStatusDone, "Skipped — backend coder disabled")
-
 		// --- Test ---
 		o.setTaskStatus(state.ID, "testing", types.TaskStatusTesting, fmt.Sprintf("Loop %d", state.LoopCount))
-		o.bus.PublishAgent(state.ID, "tester", "Running tests…", map[string]interface{}{"loop": state.LoopCount})
-		o.bus.PublishOutbound(state.ID, fmt.Sprintf("🧪 Loop %d — Running tests…", state.LoopCount), nil)
-		testResult, err := o.tester.Test(ctx, &agent.TesterContext{
+		o.publishAgent(state.ID, "tester", "Running tests…", map[string]interface{}{"loop": state.LoopCount})
+		o.publishOutbound(state.ID, fmt.Sprintf("🧪 Loop %d — Running tests…", state.LoopCount))
+		testCtx, testSpan := tracing.StartPhaseSpan(loopCtx, state.ID, "testing")
+		testResult, err := o.tester.Test(testCtx, &tester_agent.TesterContext{
 			SessionID:      state.ID,
 			LoopCount:      state.LoopCount,
 			PriorReport:    prevTesterReport,
@@ -748,15 +880,20 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		})
 		if err != nil {
 			o.setTaskStatus(state.ID, "testing", types.TaskStatusFailed, err.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Tests errored: %v", err), nil)
+			o.publishOutbound(state.ID, fmt.Sprintf("Tests errored: %v", err))
+			testSpan.End()
+			loopSpan.End()
 			continue
 		}
 		o.recordUsage(state.ID, "tester", testResult.Usage)
+		o.ensureAgentReport(testCtx, state, "tester", ".agents/tester-report.md", "# Test Report")
 		testPassed, testerErr := o.evaluateTesterReport(state.ID)
 		if testerErr != nil {
 			o.setTaskStatus(state.ID, "testing", types.TaskStatusFailed, testerErr.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Tester report invalid: %v", testerErr), nil)
-			o.recordProjectActivity(ctx, state, "orchestrator", "tester report missing/invalid")
+			o.publishOutbound(state.ID, fmt.Sprintf("Tester report invalid: %v", testerErr))
+			o.recordProjectActivity(loopCtx, state, "orchestrator", "tester report missing/invalid")
+			testSpan.End()
+			loopSpan.End()
 			continue
 		}
 		if testResult.Passed != testPassed {
@@ -764,17 +901,19 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		}
 		if testPassed {
 			o.setTaskStatus(state.ID, "testing", types.TaskStatusDone, "Tests passed")
-			o.recordProjectActivity(ctx, state, "tester", "Tests passed")
+			o.recordProjectActivity(loopCtx, state, "tester", "Tests passed")
 		} else {
 			o.setTaskStatus(state.ID, "testing", types.TaskStatusFailed, "Tests failed")
-			o.recordProjectActivity(ctx, state, "tester", "Tests failed")
+			o.recordProjectActivity(loopCtx, state, "tester", "Tests failed")
 		}
+		testSpan.End()
 
 		// --- Review ---
 		curTesterReport := o.readAgentReport(state.ID, ".agents/tester-report.md")
 		o.setTaskStatus(state.ID, "review", types.TaskStatusReview, "Review in progress")
-		o.bus.PublishAgent(state.ID, "reviewer", "Reviewing…", nil)
-		reviewResult, err := o.reviewer.Review(ctx, &agent.ReviewerContext{
+		o.publishAgent(state.ID, "reviewer", "Reviewing…", nil)
+		revCtx, revSpan := tracing.StartPhaseSpan(loopCtx, state.ID, "review")
+		reviewResult, err := o.reviewer.Review(revCtx, &reviewer_agent.ReviewerContext{
 			SessionID:    state.ID,
 			LoopCount:    state.LoopCount,
 			PriorReport:  prevReviewerReport,
@@ -782,16 +921,21 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 		})
 		if err != nil {
 			o.setTaskStatus(state.ID, "review", types.TaskStatusFailed, err.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Review failed: %v", err), nil)
+			o.publishOutbound(state.ID, fmt.Sprintf("Review failed: %v", err))
+			revSpan.End()
+			loopSpan.End()
 			continue
 		}
 		o.recordUsage(state.ID, "reviewer", reviewResult.Usage)
+		o.ensureAgentReport(revCtx, state, "reviewer", ".agents/reviewer-feedback.md", "# Reviewer Feedback")
 
 		reviewReady, reviewErr := o.evaluateReviewerReport(state.ID)
 		if reviewErr != nil {
 			o.setTaskStatus(state.ID, "review", types.TaskStatusFailed, reviewErr.Error())
-			o.bus.PublishOutbound(state.ID, fmt.Sprintf("Reviewer report invalid: %v", reviewErr), nil)
-			o.recordProjectActivity(ctx, state, "orchestrator", "reviewer report missing/invalid")
+			o.publishOutbound(state.ID, fmt.Sprintf("Reviewer report invalid: %v", reviewErr))
+			o.recordProjectActivity(loopCtx, state, "orchestrator", "reviewer report missing/invalid")
+			revSpan.End()
+			loopSpan.End()
 			continue
 		}
 		if reviewResult.ReadyForProduction != reviewReady {
@@ -800,11 +944,12 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 
 		if reviewReady {
 			o.setTaskStatus(state.ID, "review", types.TaskStatusDone, "Ready for production")
-			o.recordProjectActivity(ctx, state, "reviewer", "Review passed — ready for production")
+			o.recordProjectActivity(loopCtx, state, "reviewer", "Review passed — ready for production")
 		} else {
 			o.setTaskStatus(state.ID, "review", types.TaskStatusFailed, "Review found blocking issues")
-			o.recordProjectActivity(ctx, state, "reviewer", "Review found blocking issues")
+			o.recordProjectActivity(loopCtx, state, "reviewer", "Review found blocking issues")
 		}
+		revSpan.End()
 
 		// Snapshot all reports for the NEXT loop iteration's agent context.
 		prevFrontendReport = o.readAgentReport(state.ID, ".agents/frontend-status.md")
@@ -813,26 +958,28 @@ func (o *Orchestrator) runWorkflow(ctx context.Context, state *SessionState) {
 
 		if testPassed && reviewReady {
 			o.appendOrchestratorLog(state.ID, "Orchestrator checked tester/reviewer reports and validated final result")
-			o.recordProjectActivity(ctx, state, "orchestrator", fmt.Sprintf("Loop %d complete — all tests passed, ready for production", state.LoopCount))
+			o.recordProjectActivity(loopCtx, state, "orchestrator", fmt.Sprintf("Loop %d complete — all tests passed, ready for production", state.LoopCount))
 			o.setPhase(state, "awaiting_user_review")
 			o.setStatus(state, "awaiting_review")
-			o.bus.PublishOutbound(state.ID, "✅ All tests passed — application is ready!\n\n📝 Please share your thoughts on the generated output. Your feedback will be recorded to improve future sessions.", nil)
-			o.bus.PublishKanban(state.ID, map[string]interface{}{"action": "workflow_complete", "status": "awaiting_review"})
+			o.publishOutbound(state.ID, "✅ All tests passed — application is ready!\n\n📝 Please share your thoughts on the generated output. Your feedback will be recorded to improve future sessions.")
+			o.publishKanban(state.ID, map[string]interface{}{"action": "workflow_complete", "status": "awaiting_review"})
 			o.archiveReports(state.ID)
+			loopSpan.End()
 			return
 		}
 
-		o.recordProjectActivity(ctx, state, "orchestrator", fmt.Sprintf("Loop %d failed — applying fixes", state.LoopCount))
-		o.bus.PublishOutbound(state.ID, fmt.Sprintf("⚠️  Tests failed (loop %d/%d). Applying fixes…", state.LoopCount, state.MaxLoops), nil)
+		o.recordProjectActivity(loopCtx, state, "orchestrator", fmt.Sprintf("Loop %d failed — applying fixes", state.LoopCount))
+		o.publishOutbound(state.ID, fmt.Sprintf("⚠️  Tests failed (loop %d/%d). Applying fixes…", state.LoopCount, state.MaxLoops))
+		loopSpan.End()
 		time.Sleep(2 * time.Second)
 	}
 
 	// HitL escalation
 	o.setPhase(state, "requires_human")
 	o.setStatus(state, "requires_human_intervention")
-	o.bus.PublishOutbound(state.ID, fmt.Sprintf(
-		"🛑 Max loops (%d) reached. Please review errors in `.agents/` and provide guidance.", state.MaxLoops), nil)
-	o.bus.PublishKanban(state.ID, map[string]interface{}{"action": "human_intervention_required", "loops": state.LoopCount})
+	o.publishOutbound(state.ID, fmt.Sprintf(
+		"🛑 Max loops (%d) reached. Please review errors in `.agents/` and provide guidance.", state.MaxLoops))
+	o.publishKanban(state.ID, map[string]interface{}{"action": "human_intervention_required", "loops": state.LoopCount})
 	o.maybeCleanupSession(state)
 }
 
@@ -874,6 +1021,7 @@ func (o *Orchestrator) summarizeProjectMemory(ctx context.Context, state *Sessio
 }
 
 // AllowTool enforces orchestrator policy for agent tool usage.
+// Subagent names use the format "parent::sub::taskID" and inherit the parent's policy.
 func (o *Orchestrator) AllowTool(agentName, toolName string, _ map[string]any) (bool, string) {
 	o.mu.RLock()
 	policy := o.toolPolicy
@@ -881,7 +1029,15 @@ func (o *Orchestrator) AllowTool(agentName, toolName string, _ map[string]any) (
 	if policy == nil {
 		return true, ""
 	}
-	allowedTools, ok := policy.AllowedToolsByAgent[agentName]
+
+	// Subagents inherit the parent agent's tool policy.
+	// Names follow: "parent_name::sub::subtask_id"
+	policyAgent := agentName
+	if idx := strings.Index(agentName, "::sub::"); idx >= 0 {
+		policyAgent = agentName[:idx]
+	}
+
+	allowedTools, ok := policy.AllowedToolsByAgent[policyAgent]
 	if !ok || len(allowedTools) == 0 {
 		// Unknown agent falls back to allow-all for backward compatibility.
 		return true, ""
@@ -897,7 +1053,7 @@ func (o *Orchestrator) AllowTool(agentName, toolName string, _ map[string]any) (
 // BeforeToolExecution receives pre-execution hooks from the tool registry.
 func (o *Orchestrator) BeforeToolExecution(ctx context.Context, agentName, toolName string, args map[string]any) {
 	sessionID, _ := ctx.Value("session_id").(string)
-	o.bus.PublishAgent(sessionID, agentName, "tool_start", map[string]any{
+	o.publishAgent(sessionID, agentName, "tool_start", map[string]any{
 		"tool": toolName,
 		"args": args,
 	})
@@ -950,7 +1106,7 @@ func (o *Orchestrator) AfterToolExecution(ctx context.Context, agentName, toolNa
 		o.persistSessionsLocked()
 	}
 	o.mu.Unlock()
-	o.bus.PublishKanban(sessionID, map[string]interface{}{
+	o.publishKanban(sessionID, map[string]interface{}{
 		"action": "dependency_graph_update",
 		"nodes":  len(graph.Nodes),
 		"edges":  len(graph.Edges),
@@ -1055,7 +1211,7 @@ func (o *Orchestrator) setPhase(state *SessionState, phase string) {
 	o.persistSessionsLocked()
 	o.mu.Unlock()
 	o.appendOrchestratorLog(state.ID, "Phase → "+phase)
-	o.bus.PublishKanban(state.ID, map[string]interface{}{"action": "phase_change", "phase": phase})
+	o.publishKanban(state.ID, map[string]interface{}{"action": "phase_change", "phase": phase})
 }
 
 func (o *Orchestrator) setStatus(state *SessionState, status string) {
@@ -1064,7 +1220,43 @@ func (o *Orchestrator) setStatus(state *SessionState, status string) {
 	state.UpdatedAt = time.Now()
 	o.persistSessionsLocked()
 	o.mu.Unlock()
-	o.bus.PublishKanban(state.ID, map[string]interface{}{"action": "status_change", "status": status})
+	o.publishKanban(state.ID, map[string]interface{}{"action": "status_change", "status": status})
+}
+
+// ── Bus v2 convenience helpers ───────────────────────────────────────────────
+// These thin wrappers keep the call-sites identical to the old v1 API.
+
+func (o *Orchestrator) publishOutbound(sessionID, content string) {
+	_ = o.bus.PublishOutbound(context.Background(), bus.OutboundMessage{
+		Channel: "orchestrator",
+		ChatID:  sessionID,
+		Content: content,
+	})
+}
+
+func (o *Orchestrator) publishAgent(sessionID, agentID, content string, metadata map[string]interface{}) {
+	_ = o.bus.PublishAgent(context.Background(), bus.AgentMessage{
+		SessionID: sessionID,
+		AgentID:   agentID,
+		Content:   content,
+		Metadata:  metadata,
+	})
+}
+
+func (o *Orchestrator) publishKanban(sessionID string, metadata map[string]interface{}) {
+	_ = o.bus.PublishKanban(context.Background(), bus.KanbanMessage{
+		SessionID: sessionID,
+		Metadata:  metadata,
+	})
+}
+
+func (o *Orchestrator) publishInbound(sessionID, content string) {
+	_ = o.bus.PublishInbound(context.Background(), bus.InboundMessage{
+		Channel:    "orchestrator",
+		ChatID:     sessionID,
+		Content:    content,
+		SessionKey: sessionID,
+	})
 }
 
 func (o *Orchestrator) appendOrchestratorLog(id, msg string) {
@@ -1099,9 +1291,25 @@ func (o *Orchestrator) ensureAgentReport(ctx context.Context, state *SessionStat
 	// Agent-specific retry: give the agent a focused second chance.
 	switch agentName {
 	case "frontend_coder":
-		o.bus.PublishOutbound(state.ID, "Frontend report missing — requesting focused report write…", nil)
-		if usage, err := o.frontendCoder.WriteReport(ctx, &agent.FrontendCoderContext{SessionID: state.ID}); err == nil {
+		o.publishOutbound(state.ID, "Frontend report missing — requesting focused report write…")
+		if usage, err := o.frontendCoder.WriteReport(ctx, &frontend_agent.FrontendCoderContext{SessionID: state.ID}); err == nil {
 			o.recordUsage(state.ID, agentName, usage)
+		}
+		if err := o.requireReport(state.ID, reportPath, defaultHeader); err == nil {
+			return
+		}
+	case "tester":
+		o.publishOutbound(state.ID, "Tester report missing — requesting focused report write…")
+		if testResult, err := o.tester.Test(ctx, &tester_agent.TesterContext{SessionID: state.ID}); err == nil {
+			o.recordUsage(state.ID, agentName, testResult.Usage)
+		}
+		if err := o.requireReport(state.ID, reportPath, defaultHeader); err == nil {
+			return
+		}
+	case "reviewer":
+		o.publishOutbound(state.ID, "Reviewer report missing — requesting focused report write…")
+		if reviewResult, err := o.reviewer.Review(ctx, &reviewer_agent.ReviewerContext{SessionID: state.ID}); err == nil {
+			o.recordUsage(state.ID, agentName, reviewResult.Usage)
 		}
 		if err := o.requireReport(state.ID, reportPath, defaultHeader); err == nil {
 			return
@@ -1168,7 +1376,6 @@ func (o *Orchestrator) defaultTasks(sessionID string) []*types.Task {
 	return []*types.Task{
 		{ID: "analyze", SessionID: sessionID, Title: "Analyze HTML", Description: "Extract components, pages and API needs", Status: types.TaskStatusBacklog, AgentID: "analyzer", CreatedAt: now, UpdatedAt: now},
 		{ID: "frontend", SessionID: sessionID, Title: "Generate frontend", Description: "Generate frontend UI from analyzer output", Status: types.TaskStatusBacklog, AgentID: "frontend_coder", CreatedAt: now, UpdatedAt: now},
-		{ID: "backend", SessionID: sessionID, Title: "Backend integration (disabled)", Description: "Backend coder disabled; use mocked/stubbed backend interactions", Status: types.TaskStatusBacklog, AgentID: "backend_coder", CreatedAt: now, UpdatedAt: now},
 		{ID: "testing", SessionID: sessionID, Title: "Test application workflow", Description: "Run deterministic checks and collect results", Status: types.TaskStatusBacklog, AgentID: "tester", CreatedAt: now, UpdatedAt: now},
 		{ID: "review", SessionID: sessionID, Title: "Review UI quality", Description: "Review visual issues and responsiveness", Status: types.TaskStatusBacklog, AgentID: "reviewer", CreatedAt: now, UpdatedAt: now},
 	}
@@ -1252,7 +1459,7 @@ func (o *Orchestrator) recordUsage(sessionID, source string, usage *types.UsageI
 	copy(usageSnapshot, state.TokenUsage)
 	o.mu.Unlock()
 
-	o.bus.PublishKanban(sessionID, map[string]interface{}{
+	o.publishKanban(sessionID, map[string]interface{}{
 		"action": "token_usage",
 		"usage":  usageSnapshot,
 	})
@@ -1279,7 +1486,7 @@ func (o *Orchestrator) setTaskStatus(sessionID, taskID string, status types.Task
 			task.Metadata["detail"] = detail
 		}
 		o.persistSessionsLocked()
-		o.bus.PublishKanban(sessionID, map[string]interface{}{
+		o.publishKanban(sessionID, map[string]interface{}{
 			"action":  "task_update",
 			"task_id": task.ID,
 			"status":  status,
@@ -1337,7 +1544,7 @@ func (o *Orchestrator) discoverSessionStatesFromWorkspace() (map[string]*Session
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") || name == "frontend" || name == "backend" || name == "contracts" || name == "sandbox" || name == "archive" {
+		if strings.HasPrefix(name, ".") || name == "frontend" || name == "contracts" || name == "sandbox" || name == "archive" {
 			continue
 		}
 
@@ -1352,7 +1559,7 @@ func (o *Orchestrator) discoverSessionStatesFromWorkspace() (map[string]*Session
 			WorkspacePath: sessionDir,
 			CurrentPhase:  "unknown",
 			LoopCount:     0,
-			MaxLoops:      1000,
+			MaxLoops:      50,
 			Status:        "discovered",
 			Tasks:         o.defaultTasks(name),
 			TokenUsage:    o.defaultTokenUsage(),

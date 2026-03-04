@@ -79,7 +79,16 @@ func (t *TestScaffoldTool) Description() string {
 		"sample page test) under <session>/frontend/. Also installs test devDependencies into " +
 		"package.json. Skips files that already exist."
 }
-func (t *TestScaffoldTool) Parameters() map[string]any { return sessionIDParams() }
+func (t *TestScaffoldTool) Parameters() map[string]any { return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"session_id": map[string]any{
+				"type":        "string",
+				"description": "The session UUID (workspace subdirectory)",
+			},
+		},
+		"required": []string{"session_id"},
+	} }
 
 func (t *TestScaffoldTool) Execute(ctx context.Context, args map[string]any) *types.ToolResult {
 	sid, errR := parseSessionID(args)
@@ -142,7 +151,16 @@ func NewTestRunTool(root string) *TestRunTool {
 }
 func (t *TestRunTool) Name() string        { return "test_run" }
 func (t *TestRunTool) Description() string { return "Run `npm test` (Jest) in the session's frontend/ directory." }
-func (t *TestRunTool) Parameters() map[string]any { return sessionIDParams() }
+func (t *TestRunTool) Parameters() map[string]any { return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"session_id": map[string]any{
+				"type":        "string",
+				"description": "The session UUID (workspace subdirectory)",
+			},
+		},
+		"required": []string{"session_id"},
+	} }
 
 func (t *TestRunTool) Execute(ctx context.Context, args map[string]any) *types.ToolResult {
 	sid, errR := parseSessionID(args)
@@ -174,7 +192,16 @@ func (t *TestCoverageTool) Name() string { return "test_coverage" }
 func (t *TestCoverageTool) Description() string {
 	return "Run `npm test -- --coverage` (Jest with coverage report) in the session's frontend/ directory."
 }
-func (t *TestCoverageTool) Parameters() map[string]any { return sessionIDParams() }
+func (t *TestCoverageTool) Parameters() map[string]any { return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"session_id": map[string]any{
+				"type":        "string",
+				"description": "The session UUID (workspace subdirectory)",
+			},
+		},
+		"required": []string{"session_id"},
+	} }
 
 func (t *TestCoverageTool) Execute(ctx context.Context, args map[string]any) *types.ToolResult {
 	sid, errR := parseSessionID(args)
@@ -221,7 +248,16 @@ func (t *TestCheckAllTool) Description() string {
 	return "Run the FULL test pipeline (jest.config check → test deps → npm test → coverage) " +
 		"in one call. Returns a structured ✅/❌ summary table."
 }
-func (t *TestCheckAllTool) Parameters() map[string]any { return sessionIDParams() }
+func (t *TestCheckAllTool) Parameters() map[string]any { return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"session_id": map[string]any{
+				"type":        "string",
+				"description": "The session UUID (workspace subdirectory)",
+			},
+		},
+		"required": []string{"session_id"},
+	} }
 
 func (t *TestCheckAllTool) Execute(ctx context.Context, args map[string]any) *types.ToolResult {
 	sid, errR := parseSessionID(args)

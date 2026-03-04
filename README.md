@@ -6,7 +6,7 @@ An agentic coding platform for full-stack development with multi-agent orchestra
 
 - **Backend:** Go (Fiber framework)
 - **Frontend:** Next.js + TypeScript (for artifacts)
-- **Agents:** Analyzer, FrontendCoder, BackendCoder, Tester, Reviewer
+- **Agents:** Analyzer, FrontendCoder, Tester, Reviewer
 - **Communication:** Markdown files in `.agents/` directory
 - **Sandbox:** Docker Compose with fresh rebuilds
 - **Orchestration:** Message bus with WebSocket for real-time updates
@@ -101,7 +101,6 @@ workspace/{session_id}/
 
 - [x] Implement Analyzer agent
 - [x] Implement FrontendCoder agent
-- [x] Implement BackendCoder agent
 - [ ] Implement Tester agent with Playwright
 - [ ] Implement Reviewer agent
 - [ ] Add template bricks (kb/)
